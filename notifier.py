@@ -467,10 +467,14 @@ def send_telegram_message(
 
     try:
         resp = requests.post(url, json=payload, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get("ok"):
-            raise RuntimeError(f"Telegram API error code: {data.get('error_code')}")
+        data = resp.json() if resp.content else {}
+        if resp.status_code == 400 and isinstance(data.get("parameters"), dict) and data["parameters"].get("migrate_to_chat_id"):
+            payload["chat_id"] = str(data["parameters"]["migrate_to_chat_id"])
+            resp = requests.post(url, json=payload, timeout=15)
+            data = resp.json() if resp.content else {}
+        if not resp.ok or not data.get("ok"):
+            desc = redact_text(str(data.get("description") or f"HTTP {resp.status_code}"), cfg)
+            raise RuntimeError(f"Telegram API error ({data.get('error_code', resp.status_code)}): {desc}")
         return (data.get("result") or {}).get("message_id")
     except Exception as exc:
         raise RuntimeError(f"Failed to send Telegram message: {redact_text(str(exc), cfg)}")
