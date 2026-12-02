@@ -27,6 +27,9 @@ def default_state() -> dict[str, Any]:
         "last_title_soc": None,
         "active_outage_message_id": None,
         "last_dtek_tg_post_id": None,
+        "auto_control_paused": False,
+        "manual_override": None,
+        "last_manual_dtek_trigger": None,
         "ecoflow": {
             "grid_status": None,
             "offline_streak": 0,
@@ -41,6 +44,18 @@ def default_state() -> dict[str, Any]:
                 "max_chg_soc": None,
                 "ac_enabled": None,
             },
+        },
+        "oukitel": {
+            "token": None,
+            "token_expires_at": None,
+            "grid_status": None,
+            "offline_streak": 0,
+            "offline_notified": False,
+            "outage_started_ts": None,
+            "warned_low_30": False,
+            "warned_low_23": False,
+            "last_soc": None,
+            "ac_enabled": None,
         },
     }
 
@@ -62,9 +77,58 @@ def _merge_defaults(loaded: dict[str, Any]) -> dict[str, Any]:
                     elif ev is not None or ek not in merged_eco:
                         merged_eco[ek] = ev
                 base["ecoflow"] = merged_eco
+        elif k == "oukitel":
+            ouk = loaded.get("oukitel")
+            if isinstance(ouk, dict):
+                merged_ouk = copy.deepcopy(v)
+                for ok, ov in ouk.items():
+                    if ov is not None or ok not in merged_ouk:
+                        merged_ouk[ok] = ov
+                base["oukitel"] = merged_ouk
         elif k in loaded and loaded[k] is not None:
             base[k] = loaded[k]
+    # Preserve any extra keys created by the Worker
+    for k, v in loaded.items():
+        if k not in base:
+            base[k] = v
     return base
+
+
+WORKER_OWNED_KEYS = (
+    "auto_control_paused",
+    "manual_override",
+    "last_manual_dtek_trigger",
+)
+
+
+def merge_worker_flags(local_state: dict[str, Any], remote_state: dict[str, Any] | None) -> dict[str, Any]:
+    """
+    Merge interactive flags written by the Cloudflare Worker during a long-running
+    GitHub Actions job so Python never clobbers recent user actions.
+    """
+    merged = copy.deepcopy(local_state)
+    if not isinstance(remote_state, dict):
+        return merged
+    for key in WORKER_OWNED_KEYS:
+        if key in remote_state:
+            merged[key] = copy.deepcopy(remote_state[key])
+    remote_ouk = remote_state.get("oukitel")
+    if isinstance(remote_ouk, dict):
+        local_ouk = merged.setdefault("oukitel", {})
+        remote_tok = remote_ouk.get("token")
+        remote_exp = remote_ouk.get("token_expires_at")
+        local_exp = local_ouk.get("token_expires_at")
+        try:
+            r_exp_f = float(remote_exp or 0)
+            l_exp_f = float(local_exp or 0)
+        except (TypeError, ValueError):
+            r_exp_f = 0.0
+            l_exp_f = 0.0
+        if remote_tok is not None and (not local_ouk.get("token") or r_exp_f > l_exp_f):
+            local_ouk["token"] = remote_tok
+            if remote_exp is not None:
+                local_ouk["token_expires_at"] = remote_exp
+    return merged
 
 
 class StateStore:
@@ -110,20 +174,50 @@ class StateStore:
                     time.sleep(1.5 * (attempt + 1))
         raise RuntimeError(f"Failed to load state from Gist: {redact_text(str(last_err), self.cfg)}")
 
+    def _try_fetch_remote_raw(self) -> dict[str, Any] | None:
+        url = f"https://api.github.com/gists/{self.cfg.gist_id}"
+        try:
+            resp = requests.get(url, headers=self._headers(), timeout=10)
+            resp.raise_for_status()
+            payload = resp.json()
+            files = payload.get("files") or {}
+            file_obj = files.get(STATE_FILENAME)
+            if not file_obj or not file_obj.get("content"):
+                return None
+            raw_content = str(file_obj["content"]).lstrip("\ufeff").strip()
+            if not raw_content:
+                return None
+            parsed = json.loads(raw_content)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    def refresh_worker_flags(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Re-fetch worker-owned flags from Gist mid-run to avoid stale decisions."""
+        if not self.use_gist:
+            return state
+        remote_latest = self._try_fetch_remote_raw()
+        if remote_latest is None:
+            return state
+        return merge_worker_flags(state, remote_latest)
+
     def save(self, state: dict[str, Any]) -> None:
         for key in ("warned_slot_ids", "canceled_slot_ids"):
             items = state.get(key)
             if isinstance(items, list) and len(items) > 100:
                 state[key] = items[-100:]
 
-        serialized = json.dumps(state, ensure_ascii=False, indent=2)
-
         if not self.use_gist:
             if os.getenv("GITHUB_ACTIONS") == "true":
                 raise RuntimeError("GIST_ID and GIST_TOKEN are required in GitHub Actions")
+            serialized = json.dumps(state, ensure_ascii=False, indent=2)
             with open(LOCAL_STATE_PATH, "w", encoding="utf-8") as f:
                 f.write(serialized)
             return
+
+        remote_latest = self._try_fetch_remote_raw()
+        merged_state = merge_worker_flags(state, remote_latest)
+        serialized = json.dumps(merged_state, ensure_ascii=False, indent=2)
 
         url = f"https://api.github.com/gists/{self.cfg.gist_id}"
         body = {"files": {STATE_FILENAME: {"content": serialized}}}

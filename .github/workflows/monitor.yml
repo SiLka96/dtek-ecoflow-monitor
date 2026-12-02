@@ -4,7 +4,7 @@ on:
   schedule:
     - cron: '*/5 * * * *'
   repository_dispatch:
-    types: [cron-trigger]
+    types: [cron-trigger, force-dtek]
   workflow_dispatch:
     inputs:
       force_report:
@@ -65,9 +65,15 @@ jobs:
           ECOFLOW_SN: ${{ secrets.ECOFLOW_SN }}
           ECOFLOW_AUTO_CONTROL: ${{ secrets.ECOFLOW_AUTO_CONTROL }}
           ECOFLOW_SURVIVAL_AC_OFF: ${{ secrets.ECOFLOW_SURVIVAL_AC_OFF }}
+          OUKITEL_EMAIL: ${{ secrets.OUKITEL_EMAIL }}
+          OUKITEL_PASSWORD: ${{ secrets.OUKITEL_PASSWORD }}
+          OUKITEL_REGION: ${{ secrets.OUKITEL_REGION }}
+          OUKITEL_AUTO_CONTROL: ${{ secrets.OUKITEL_AUTO_CONTROL }}
         run: |
           ARGS=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_report }}" = "true" ]; then
             ARGS="--force-report"
+          elif [ "${{ github.event_name }}" = "repository_dispatch" ] && [ "${{ github.event.action }}" = "force-dtek" ]; then
+            ARGS="--force-dtek"
           fi
           python main.py $ARGS

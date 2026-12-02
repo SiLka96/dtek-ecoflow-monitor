@@ -12,7 +12,9 @@ from dtek_parser import fetch_dtek_status
 from dtek_tg_monitor import check_dtek_telegram_channel
 from ecoflow_client import EcoFlowClient
 from ecoflow_controller import apply_ecoflow_actions
+from oukitel_client import OukitelClient
 from notifier import (
+    build_dashboard_keyboard,
     build_dtek_change_message,
     build_force_report_message,
     build_grid_off_message,
@@ -127,6 +129,7 @@ def _tomorrow_signature(slots: list[dict[str, str]] | None) -> str | None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="DTEK Odesa + EcoFlow Monitor")
     parser.add_argument("--force-report", action="store_true", help="Send full summary immediately")
+    parser.add_argument("--force-dtek", action="store_true", help="Force immediate Playwright DTEK refresh without extra report message")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -150,8 +153,8 @@ def main() -> int:
     eco_outage_duration_min: int | None = None
     eco_log_status = "disabled"
 
-    # 1. EcoFlow check in HYBRID mode
-    if mode == "HYBRID":
+    # 1. EcoFlow check when EcoFlow credentials are configured
+    if cfg.ecoflow_active:
         eco_data = EcoFlowClient(cfg).fetch_status()
         eco_state = state["ecoflow"]
         prev_grid = eco_state.get("grid_status")
@@ -214,6 +217,79 @@ def main() -> int:
                     _notify(build_low_soc_message(eco_data, critical=False), reply_to=state.get("active_outage_message_id"))
                     eco_state["warned_low_30"] = True
 
+    ouk_data: dict[str, Any] | None = None
+    ouk_transition_to_off = False
+    ouk_transition_to_on = False
+    ouk_outage_duration_min: int | None = None
+    ouk_log_status = "disabled"
+
+    # 1b. OUKITEL check when OUKITEL credentials are configured
+    if cfg.oukitel_active:
+        ouk_data = OukitelClient(cfg, state=state).fetch_status()
+        ouk_state = state.setdefault("oukitel", {})
+        prev_ouk_grid = ouk_state.get("grid_status")
+        curr_ouk_grid = ouk_data.get("grid_status", "offline")
+        ouk_log_status = curr_ouk_grid
+
+        if curr_ouk_grid == "offline":
+            ouk_state["offline_streak"] = int(ouk_state.get("offline_streak", 0)) + 1
+            if ouk_state["offline_streak"] >= 2 and not ouk_state.get("offline_notified"):
+                _notify(build_offline_message(is_offline=True, station_name="OUKITEL"))
+                ouk_state["offline_notified"] = True
+                ouk_state["grid_status"] = "offline"
+        else:
+            was_ouk_offline = bool(ouk_state.get("offline_notified"))
+            ouk_state["offline_streak"] = 0
+            ouk_state["offline_notified"] = False
+
+            if was_ouk_offline:
+                _notify(
+                    build_offline_message(
+                        is_offline=False,
+                        eco=eco_data,
+                        dtek=state.get("dtek_cache"),
+                        ouk=ouk_data,
+                        station_name="OUKITEL",
+                    )
+                )
+
+            if prev_ouk_grid == "on" and curr_ouk_grid == "off":
+                ouk_transition_to_off = True
+                ouk_state["outage_started_ts"] = now_ts
+                ouk_state["warned_low_30"] = False
+                ouk_state["warned_low_23"] = False
+            elif prev_ouk_grid == "off" and curr_ouk_grid == "on":
+                ouk_transition_to_on = True
+                started_ts = ouk_state.get("outage_started_ts")
+                if started_ts:
+                    ouk_outage_duration_min = max(1, int(round((now_ts - float(started_ts)) / 60.0)))
+                ouk_state["outage_started_ts"] = None
+                ouk_state["warned_low_30"] = False
+                ouk_state["warned_low_23"] = False
+
+            ouk_state["grid_status"] = curr_ouk_grid
+            if ouk_data.get("soc") is not None:
+                ouk_state["last_soc"] = ouk_data["soc"]
+            if ouk_data.get("ac_enabled") is not None:
+                ouk_state["ac_enabled"] = ouk_data["ac_enabled"]
+
+            # Low SOC alerts while running on battery
+            if curr_ouk_grid == "off" and ouk_data.get("soc") is not None:
+                soc = int(ouk_data["soc"])
+                if soc <= 23 and not ouk_state.get("warned_low_23"):
+                    _notify(
+                        build_low_soc_message(ouk_data, critical=True, station_name="OUKITEL"),
+                        reply_to=state.get("active_outage_message_id"),
+                    )
+                    ouk_state["warned_low_23"] = True
+                    ouk_state["warned_low_30"] = True
+                elif soc <= 30 and not ouk_state.get("warned_low_30"):
+                    _notify(
+                        build_low_soc_message(ouk_data, critical=False, station_name="OUKITEL"),
+                        reply_to=state.get("active_outage_message_id"),
+                    )
+                    ouk_state["warned_low_30"] = True
+
     # 2. Early monitor of official @dtek_ua Telegram channel
     new_tg_post_id, tg_alerts = check_dtek_telegram_channel(state.get("last_dtek_tg_post_id"))
     state["last_dtek_tg_post_id"] = new_tg_post_id
@@ -235,8 +311,10 @@ def main() -> int:
 
     need_dtek = bool(
         args.force_report
+        or args.force_dtek
         or dtek_cache is None
         or eco_transition_to_off
+        or ouk_transition_to_off
         or tg_alerts
         or cached_upcoming is not None
         or approaching_warned
@@ -295,7 +373,7 @@ def main() -> int:
                     delta_min = (old_slot["start_dt"] - now_kyiv).total_seconds() / 60.0
                     if -5.0 <= delta_min <= 45.0 and wid not in fresh_slot_ids:
                         _notify(
-                            build_outage_canceled_message(old_slot, dtek_fresh, eco_data),
+                            build_outage_canceled_message(old_slot, dtek_fresh, eco_data, ouk=ouk_data),
                             reply_to=state.get("active_outage_message_id"),
                         )
                         state["active_outage_message_id"] = None
@@ -306,12 +384,17 @@ def main() -> int:
             upcoming_fresh = _find_upcoming_slot(dtek_fresh, now_kyiv, 20.0, 40.0)
             warned_set = set(warned_ids)
             if upcoming_fresh and upcoming_fresh["slot_id"] not in warned_set:
+                primary_station = (
+                    eco_data
+                    if (eco_data and eco_data.get("grid_status") in ("on", "off"))
+                    else (ouk_data or eco_data)
+                )
                 light_currently_on = (
                     dtek_fresh.get("status") == "on"
-                    and (mode == "DTEK_ONLY" or (eco_data and eco_data.get("grid_status") != "off"))
+                    and (mode == "DTEK_ONLY" or (primary_station is not None and primary_station.get("grid_status") != "off"))
                 )
                 if light_currently_on:
-                    msg_id = _notify(build_pre_outage_warning(upcoming_fresh, dtek_fresh, eco_data))
+                    msg_id = _notify(build_pre_outage_warning(upcoming_fresh, dtek_fresh, eco_data, ouk=ouk_data))
                     if state.get("active_outage_message_id") is None and msg_id is not None:
                         state["active_outage_message_id"] = msg_id
                     warned_ids.append(upcoming_fresh["slot_id"])
@@ -320,11 +403,17 @@ def main() -> int:
             state["canceled_slot_ids"] = canceled_ids
 
             # Notify on DTEK status / today's schedule changes (using reply thread when active outage exists)
-            if prev_sig is not None and new_sig != prev_sig and not eco_transition_to_off and not args.force_report:
+            if (
+                prev_sig is not None
+                and new_sig != prev_sig
+                and not eco_transition_to_off
+                and not ouk_transition_to_off
+                and not args.force_report
+            ):
                 curr_dtek_status = dtek_fresh.get("status")
                 active_reply = state.get("active_outage_message_id")
                 sent_id = _notify(
-                    build_dtek_change_message(dtek_fresh, eco_data, prev_status, old_today_slots),
+                    build_dtek_change_message(dtek_fresh, eco_data, prev_status, old_today_slots, ouk=ouk_data),
                     reply_to=active_reply,
                 )
                 if curr_dtek_status in ("stabilization", "planned", "emergency", "outage"):
@@ -345,23 +434,34 @@ def main() -> int:
             dtek_cache = dtek_fresh
 
     # 4. HYBRID real grid transitions
-    if eco_transition_to_off and eco_data is not None:
+    emit_grid_off = eco_transition_to_off or (
+        ouk_transition_to_off and not (eco_data and eco_data.get("grid_status") == "on")
+    )
+    emit_grid_on = eco_transition_to_on or (
+        ouk_transition_to_on and not (eco_data and eco_data.get("grid_status") == "off")
+    )
+    if emit_grid_off and (eco_data is not None or ouk_data is not None):
         msg_id = _notify(
-            build_grid_off_message(dtek_cache, eco_data),
+            build_grid_off_message(dtek_cache, eco_data, ouk=ouk_data),
             reply_to=state.get("active_outage_message_id"),
         )
         if state.get("active_outage_message_id") is None and msg_id is not None:
             state["active_outage_message_id"] = msg_id
-    elif eco_transition_to_on and eco_data is not None:
+    elif emit_grid_on and (eco_data is not None or ouk_data is not None):
+        dur_min = eco_outage_duration_min if eco_transition_to_on else ouk_outage_duration_min
         _notify(
-            build_grid_on_message(eco_outage_duration_min, dtek_cache, eco_data),
+            build_grid_on_message(dur_min, dtek_cache, eco_data, ouk=ouk_data),
             reply_to=state.get("active_outage_message_id"),
         )
         state["active_outage_message_id"] = None
 
+    # Refresh worker-owned flags if DTEK Playwright took noticeable time
+    if need_dtek:
+        state = store.refresh_worker_flags(state)
+
     # 5. EcoFlow Auto-Control (guarded by ECOFLOW_AUTO_CONTROL=false by default)
     ctrl_notes: list[str] = []
-    if mode == "HYBRID" and eco_data is not None:
+    if cfg.ecoflow_active and eco_data is not None:
         slots_with_dt = _collect_slots_with_dt(dtek_cache, now_kyiv)
         ctrl_notes = apply_ecoflow_actions(
             cfg,
@@ -369,31 +469,39 @@ def main() -> int:
             slots_with_dt,
             now_kyiv,
             state["ecoflow"]["auto_ctrl"],
+            state=state,
+            now_ts=now_ts,
         )
         if ctrl_notes and not args.force_report:
             _notify("\n".join(ctrl_notes))
 
     # 6. Manual --force-report
     if args.force_report:
-        report_text = build_force_report_message(mode, dtek_cache, eco_data)
+        report_text = build_force_report_message(mode, dtek_cache, eco_data, ouk=ouk_data)
         if ctrl_notes:
             report_text += "\n" + "\n".join(ctrl_notes)
         _notify(report_text)
 
-    # 7. Always silently update Pinned Live Dashboard & Group Chat Title
+    # 7. Always silently update Pinned Live Dashboard (with inline buttons) & Group Chat Title
     voltage_anomaly = bool(state["ecoflow"].get("voltage_anomaly"))
-    dashboard_html = build_pinned_dashboard(mode, dtek_cache, eco_data, now_kyiv, voltage_anomaly)
-    new_pinned_id, dash_note = update_pinned_dashboard(cfg, state.get("pinned_message_id"), dashboard_html)
+    dashboard_html = build_pinned_dashboard(mode, dtek_cache, eco_data, now_kyiv, voltage_anomaly, state=state, ouk=ouk_data)
+    reply_markup = build_dashboard_keyboard(cfg, state)
+    new_pinned_id, dash_note = update_pinned_dashboard(
+        cfg,
+        state.get("pinned_message_id"),
+        dashboard_html,
+        reply_markup=reply_markup,
+    )
     state["pinned_message_id"] = new_pinned_id
 
-    title_note = update_chat_title(cfg, state, mode, dtek_cache, eco_data, voltage_anomaly)
+    title_note = update_chat_title(cfg, state, mode, dtek_cache, eco_data, voltage_anomaly, ouk=ouk_data)
 
     state["last_mode"] = mode
     store.save(state)
 
     print(
         f"Mode: {mode} | DTEK: {dtek_log_status} | EcoFlow: {eco_log_status} | "
-        f"Dashboard: {dash_note} | Title: {title_note} | "
+        f"OUKITEL: {ouk_log_status} | Dashboard: {dash_note} | Title: {title_note} | "
         f"AutoCtrl: {len(ctrl_notes)} | Notification sent: {notification_sent}"
     )
     return 0

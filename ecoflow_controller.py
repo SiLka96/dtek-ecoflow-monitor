@@ -1,5 +1,6 @@
 import math
 import random
+import time
 from datetime import datetime
 from typing import Any
 
@@ -168,21 +169,46 @@ def plan_ecoflow_actions(
     return actions
 
 
+def is_manual_override_active(state: dict[str, Any] | None, now_ts: float | None = None) -> bool:
+    if not isinstance(state, dict):
+        return False
+    override = state.get("manual_override")
+    if not isinstance(override, dict):
+        return False
+    expires_at = override.get("expires_at")
+    if expires_at is None:
+        return False
+    try:
+        current_ts = float(now_ts) if now_ts is not None else time.time()
+        return float(expires_at) > current_ts
+    except (TypeError, ValueError):
+        return False
+
+
 def apply_ecoflow_actions(
     cfg: Config,
     eco: dict[str, Any],
     slots_with_dt: list[dict[str, Any]],
     now_kyiv: datetime,
     auto_state: dict[str, Any],
+    state: dict[str, Any] | None = None,
+    now_ts: float | None = None,
 ) -> list[str]:
     """
-    Evaluate auto-control rules and execute PUT commands only if ECOFLOW_AUTO_CONTROL=true.
+    Evaluate auto-control rules and execute PUT commands only if ECOFLOW_AUTO_CONTROL=true
+    and auto-control is not paused by user.
+    Respects active manual_override timer for charging parameters.
     Updates auto_state in-place and returns list of Russian log/chat lines.
     """
     if not cfg.ecoflow_auto_control:
         return []
+    if isinstance(state, dict) and state.get("auto_control_paused"):
+        return []
 
     planned = plan_ecoflow_actions(cfg, eco, slots_with_dt, now_kyiv, auto_state)
+    if is_manual_override_active(state, now_ts):
+        planned = [a for a in planned if a.get("kind") not in ("ac_chg_watts", "max_chg_soc")]
+
     applied_notes: list[str] = []
 
     for act in planned:

@@ -41,10 +41,28 @@ class Config:
     ecoflow_quiet_watts: int = 250
     ecoflow_night_watts: int = 200
     ecoflow_battery_wh: int = 768
+    oukitel_email: str = ""
+    oukitel_password: str = ""
+    oukitel_region: str = ""
+    oukitel_auto_control: bool = False
+
+    @property
+    def ecoflow_active(self) -> bool:
+        return bool(self.ecoflow_access_key and self.ecoflow_secret_key and self.ecoflow_sn)
+
+    @property
+    def oukitel_active(self) -> bool:
+        return bool(self.oukitel_email and self.oukitel_password and self.oukitel_region)
+
+    @property
+    def has_auto_control(self) -> bool:
+        return (self.ecoflow_active and self.ecoflow_auto_control) or (
+            self.oukitel_active and self.oukitel_auto_control
+        )
 
     @property
     def mode(self) -> str:
-        if self.ecoflow_access_key and self.ecoflow_secret_key and self.ecoflow_sn:
+        if self.ecoflow_active or self.oukitel_active:
             return "HYBRID"
         return "DTEK_ONLY"
 
@@ -60,6 +78,8 @@ class Config:
             self.ecoflow_access_key,
             self.ecoflow_secret_key,
             self.ecoflow_sn,
+            self.oukitel_email,
+            self.oukitel_password,
         ]
         return [v for v in vals if v and len(v.strip()) >= 2]
 
@@ -82,6 +102,10 @@ def load_config() -> Config:
         ecoflow_quiet_watts=_env_int("ECOFLOW_QUIET_WATTS", 250),
         ecoflow_night_watts=_env_int("ECOFLOW_NIGHT_WATTS", 200),
         ecoflow_battery_wh=_env_int("ECOFLOW_BATTERY_WH", 768),
+        oukitel_email=os.getenv("OUKITEL_EMAIL", "").strip(),
+        oukitel_password=os.getenv("OUKITEL_PASSWORD", "").strip(),
+        oukitel_region=os.getenv("OUKITEL_REGION", "").strip(),
+        oukitel_auto_control=_env_bool("OUKITEL_AUTO_CONTROL", False),
     )
 
 

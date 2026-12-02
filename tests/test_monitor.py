@@ -9,16 +9,27 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from config import Config
 from dtek_parser import calculate_hours_off, hours_dict_to_slots
 from dtek_tg_monitor import is_odesa_alert_post, parse_dtek_tg_posts
-from ecoflow_client import _pick_numeric, flatten_params
-from ecoflow_controller import plan_ecoflow_actions
+from ecoflow_client import _hmac_sha256, _pick_numeric, flatten_params
+from ecoflow_controller import apply_ecoflow_actions, is_manual_override_active, plan_ecoflow_actions
 from notifier import (
+    build_dashboard_keyboard,
     build_pinned_dashboard,
     compute_schedule_diff,
     determine_chat_title,
     is_quiet_hours,
     translate_dtek_text,
+    update_chat_title,
 )
-from state_store import _merge_defaults
+from unittest.mock import MagicMock, patch
+from oukitel_client import (
+    OukitelClient,
+    aes_128_cbc_encrypt,
+    calculate_login_signature,
+    encrypt_oukitel_password,
+    has_valid_oukitel_token,
+    parse_oukitel_telemetry,
+)
+from state_store import StateStore, _merge_defaults, merge_worker_flags
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
@@ -127,6 +138,349 @@ class TestMonitor(unittest.TestCase):
         self.assertIn("pinned_message_id", migrated)
         self.assertIn("auto_ctrl", migrated["ecoflow"])
         self.assertEqual(migrated["ecoflow"]["last_soc"], 80)
+
+    def test_worker_sync_flags_keyboard_and_override(self) -> None:
+        # HMAC parity with JS ecoflow.js vector
+        self.assertEqual(
+            _hmac_sha256("hello", "secret"),
+            "88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b",
+        )
+
+        # Keyboard in DTEK_ONLY vs HYBRID + auto-control
+        cfg_dtek = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="",
+            ecoflow_secret_key="",
+            ecoflow_sn="",
+        )
+        kb_dtek = build_dashboard_keyboard(cfg_dtek, {})
+        self.assertEqual(len(kb_dtek["inline_keyboard"]), 1)
+        self.assertEqual(kb_dtek["inline_keyboard"][0][0]["callback_data"], "cb:refresh_stations")
+
+        cfg_eco = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="ak",
+            ecoflow_secret_key="sk",
+            ecoflow_sn="sn",
+            ecoflow_auto_control=True,
+        )
+        kb_eco = build_dashboard_keyboard(cfg_eco, {"auto_control_paused": True})
+        self.assertEqual(len(kb_eco["inline_keyboard"]), 4)
+        self.assertEqual(kb_eco["inline_keyboard"][3][0]["text"], "⏸ Авто: ПАУЗА")
+
+        # Dashboard shows pause + manual override banner
+        now = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
+        exp_ts = now.timestamp() + 3600
+        dash = build_pinned_dashboard(
+            "HYBRID",
+            {"status": "on", "schedule_today": []},
+            {"grid_status": "on", "soc": 80},
+            now,
+            state={
+                "auto_control_paused": True,
+                "manual_override": {"mode": "turbo", "watts": 800, "expires_at": exp_ts},
+            },
+        )
+        self.assertIn("Авто на паузе", dash)
+        self.assertIn("Ручной режим до 15:00", dash)
+
+        # Auto-control pause & manual_override guards
+        eco = {
+            "grid_status": "on",
+            "soc": 60,
+            "min_dsg_soc": 20,
+            "max_chg_soc": 85,
+            "slow_chg_watts": 250,
+            "ac_enabled": 1,
+        }
+        slots = [{
+            "start_dt": datetime(2026, 12, 2, 15, 0, tzinfo=KYIV_TZ),
+            "end_dt": datetime(2026, 12, 2, 18, 0, tzinfo=KYIV_TZ),
+        }]
+        self.assertEqual(
+            apply_ecoflow_actions(
+                cfg_eco, eco, slots, now, {}, state={"auto_control_paused": True}, now_ts=now.timestamp()
+            ),
+            [],
+        )
+        self.assertTrue(
+            is_manual_override_active({"manual_override": {"expires_at": exp_ts}}, now.timestamp())
+        )
+        self.assertFalse(
+            is_manual_override_active({"manual_override": {"expires_at": now.timestamp() - 1}}, now.timestamp())
+        )
+
+        # StateStore merge preserves worker flags written mid-run and picks fresher OUKITEL token
+        local = _merge_defaults({
+            "auto_control_paused": False,
+            "pinned_message_id": 10,
+            "oukitel": {"token": "old_tok", "token_expires_at": 1700001000},
+        })
+        remote = {
+            "auto_control_paused": True,
+            "manual_override": {"mode": "quiet", "watts": 250, "expires_at": exp_ts},
+            "last_manual_dtek_trigger": 1700000000,
+            "oukitel": {"token": "tok123", "token_expires_at": 1700009999},
+        }
+        merged = merge_worker_flags(local, remote)
+        self.assertTrue(merged["auto_control_paused"])
+        self.assertEqual(merged["manual_override"]["watts"], 250)
+        self.assertEqual(merged["last_manual_dtek_trigger"], 1700000000)
+        self.assertEqual(merged["oukitel"]["token"], "tok123")
+        self.assertEqual(merged["pinned_message_id"], 10)
+
+        # If local token is newer than remote, keep local token
+        local_newer = _merge_defaults({"oukitel": {"token": "fresh_local", "token_expires_at": 1800000000}})
+        merged_keep = merge_worker_flags(local_newer, remote)
+        self.assertEqual(merged_keep["oukitel"]["token"], "fresh_local")
+
+        # StateStore.refresh_worker_flags fetches remote flags without clobbering local dtek_cache
+        cfg_gist = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="gid",
+            gist_token="gtok",
+            ecoflow_access_key="",
+            ecoflow_secret_key="",
+            ecoflow_sn="",
+        )
+        store = StateStore(cfg_gist)
+        local_fresh = _merge_defaults({"dtek_cache": {"status": "on"}, "auto_control_paused": False})
+        with patch.object(store, "_try_fetch_remote_raw", return_value={"auto_control_paused": True}):
+            refreshed = store.refresh_worker_flags(local_fresh)
+        self.assertTrue(refreshed["auto_control_paused"])
+        self.assertEqual(refreshed["dtek_cache"]["status"], "on")
+
+    def test_oukitel_crypto_telemetry_token_reuse_and_dashboard(self) -> None:
+        # NIST SP 800-38A F.2.1 AES-128-CBC first block test vector
+        nist_key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+        nist_iv = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+        nist_pt = bytes.fromhex("6bc1bee22e409f96e93d7e117393172a")
+        ct = aes_128_cbc_encrypt(nist_pt, nist_key, nist_iv)
+        self.assertEqual(ct[:16].hex(), "7649abac8119b246cee98e9b12e9197d")
+
+        # Known password encryption + signature vector for JS parity
+        pwd_b64 = encrypt_oukitel_password("TestPass123", "AbCdEfGh12345678")
+        sig = calculate_login_signature("user@example.com", pwd_b64, "AbCdEfGh12345678")
+        self.assertEqual(pwd_b64, "eZDpv9tsHf9E7UhmhQSDyw==")
+        self.assertEqual(sig, "ec28cbfee34453a9b2da13a81d4668c58832aa32581a69426de33921a6e257bb")
+
+        # Telemetry parsing for p11uve (grid on bypass, sentinel 5940 filtered)
+        attr_on = {
+            "deviceData": {"signalStrength": -62},
+            "customizeTslInfo": [
+                {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "99"},
+                {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "42"},
+                {"resourceCode": "total_output_power", "dataType": "INT", "resourceValce": "42"},
+                {"resourceCode": "remain_time", "dataType": "INT", "resourceValce": "5940"},
+                {"resourceCode": "remain_charging_time", "dataType": "INT", "resourceValce": "5940"},
+                {"resourceCode": "ac_switch", "dataType": "BOOL", "resourceValce": "true"},
+                {"resourceCode": "ACvoltage_Switchover", "dataType": "ENUM", "resourceValce": "230"},
+            ],
+        }
+        parsed_on = parse_oukitel_telemetry(attr_on, device_online=True, reused_token=True)
+        self.assertEqual(parsed_on["grid_status"], "on")
+        self.assertEqual(parsed_on["soc"], 99)
+        self.assertEqual(parsed_on["ac_enabled"], 1)
+        self.assertEqual(parsed_on["watts_in"], 42)
+        self.assertEqual(parsed_on["watts_out"], 42)
+        self.assertIsNone(parsed_on["ac_in_vol_v"])
+        self.assertIsNone(parsed_on["remain_minutes"])
+        self.assertTrue(parsed_on["reused_token"])
+
+        # Grid off discharging
+        attr_off = {
+            "deviceData": {},
+            "customizeTslInfo": [
+                {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "74"},
+                {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "0"},
+                {"resourceCode": "total_output_power", "dataType": "INT", "resourceValce": "45"},
+                {"resourceCode": "remain_time", "dataType": "INT", "resourceValce": "620"},
+                {"resourceCode": "ac_switch", "dataType": "BOOL", "resourceValce": "true"},
+            ],
+        }
+        parsed_off = parse_oukitel_telemetry(attr_off, device_online=True)
+        self.assertEqual(parsed_off["grid_status"], "off")
+        self.assertEqual(parsed_off["remain_minutes"], 620)
+
+        # Dashboard & chat title for OUKITEL-only HYBRID mode
+        now = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
+        dtek = {"status": "on", "schedule_today": [{"start": "15:00", "end": "18:00"}]}
+        dash = build_pinned_dashboard("HYBRID", dtek, None, now, ouk=parsed_on)
+        self.assertIn("🟢 <b>Свет есть</b>", dash)
+        self.assertIn("OUKITEL:", dash)
+        self.assertIn("99%", dash)
+        self.assertIn("42 Вт", dash)
+
+        title, key, soc, dyn = determine_chat_title("HYBRID", dtek, None, False, ouk=parsed_off)
+        self.assertEqual(title, "🔴 Свет | 74%")
+        self.assertEqual((key, soc, dyn), ("off", 74, True))
+
+        # Dual station title (EcoFlow + OUKITEL)
+        eco_on = {"grid_status": "on", "soc": 85, "watts_in": 0, "watts_out": 20}
+        dual_title, _, _, _ = determine_chat_title("HYBRID", dtek, eco_on, False, ouk=parsed_on)
+        self.assertEqual(dual_title, "🟢 Свет | 85%/99%")
+
+        # Cached token reuse + 5032 re-login + auto_control guard
+        cfg_ouk = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="",
+            ecoflow_secret_key="",
+            ecoflow_sn="",
+            oukitel_email="u@e.c",
+            oukitel_password="pw",
+            oukitel_region="EU",
+            oukitel_auto_control=False,
+        )
+        future_exp = int(datetime.now().timestamp()) + 3600
+        st = _merge_defaults({"oukitel": {"token": "cached_tok", "token_expires_at": future_exp}})
+        self.assertTrue(has_valid_oukitel_token(st))
+
+        calls: list[str] = []
+
+        def fake_request(method, url, **kwargs):
+            calls.append(f"{method} {url}")
+            resp = MagicMock()
+            resp.status_code = 200
+            if "userDeviceList" in url:
+                resp.json.return_value = {
+                    "code": 200,
+                    "data": {"list": [{"productKey": "p11uve", "deviceKey": "dk1", "onlineStatus": 1}]},
+                }
+            elif "getDeviceBusinessAttributes" in url:
+                resp.json.return_value = {"code": 200, "data": attr_on}
+            else:
+                raise AssertionError(f"Unexpected call {url}")
+            return resp
+
+        with patch("oukitel_client.requests.request", side_effect=fake_request):
+            client = OukitelClient(cfg_ouk, state=st)
+            res = client.fetch_status()
+        self.assertTrue(res["api_ok"])
+        self.assertTrue(res["reused_token"])
+        self.assertFalse(any("emailPwdLogin" in c for c in calls))
+
+        # Guarded by OUKITEL_AUTO_CONTROL=false
+        ctrl_blocked = client.set_ac_enabled(False)
+        self.assertFalse(ctrl_blocked["ok"])
+        self.assertIn("OUKITEL_AUTO_CONTROL=false", ctrl_blocked["error"])
+
+        # Ensure zero DC/USB off commands in oukitel_client.py
+        ouk_src = pathlib.Path(__file__).resolve().parent.parent.joinpath("oukitel_client.py").read_text(encoding="utf-8")
+        self.assertNotIn("dc_switch", ouk_src)
+        self.assertNotIn("usb_switch", ouk_src)
+
+        # String ac_switch ("false"/"0") when dataType is ENUM/TEXT must parse as 0 (OFF)
+        parsed_str_off = parse_oukitel_telemetry(
+            {
+                "deviceData": {},
+                "customizeTslInfo": [
+                    {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "90"},
+                    {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "0"},
+                    {"resourceCode": "ac_switch", "dataType": "ENUM", "resourceValce": "false"},
+                ],
+            },
+            device_online=True,
+        )
+        self.assertEqual(parsed_str_off["ac_enabled"], 0)
+
+        # 5032 re-login retry in fetch_status and set_ac_enabled (when OUKITEL_AUTO_CONTROL=true)
+        cfg_ouk_ctrl = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="",
+            ecoflow_secret_key="",
+            ecoflow_sn="",
+            oukitel_email="u@e.c",
+            oukitel_password="pw",
+            oukitel_region="EU",
+            oukitel_auto_control=True,
+        )
+        st_retry = _merge_defaults({"oukitel": {"token": "stale_tok", "token_expires_at": future_exp}})
+        retry_calls: list[str] = []
+        control_bodies: list[dict] = []
+        list_attempt = 0
+
+        def fake_retry_request(method, url, **kwargs):
+            nonlocal list_attempt
+            retry_calls.append(f"{method} {url}")
+            resp = MagicMock()
+            resp.status_code = 200
+            if "userDeviceList" in url:
+                list_attempt += 1
+                if list_attempt == 1:
+                    resp.json.return_value = {"code": 5032, "msg": "token expired"}
+                else:
+                    resp.json.return_value = {
+                        "code": 200,
+                        "data": {"list": [{"productKey": "p11uve", "productName": "P1000PLUS", "deviceKey": "dk1", "onlineStatus": 1}]},
+                    }
+            elif "emailPwdLogin" in url:
+                resp.json.return_value = {
+                    "code": 200,
+                    "data": {"accessToken": {"token": "fresh_tok_py", "expirationTime": ""}},
+                }
+            elif "getDeviceBusinessAttributes" in url:
+                resp.json.return_value = {"code": 200, "data": attr_on}
+            elif "batchControlDevice" in url:
+                control_bodies.append(kwargs.get("json", {}))
+                resp.json.return_value = {"code": 200}
+            else:
+                raise AssertionError(f"Unexpected call {url}")
+            return resp
+
+        with patch("oukitel_client.requests.request", side_effect=fake_retry_request):
+            client_retry = OukitelClient(cfg_ouk_ctrl, state=st_retry)
+            res_retry = client_retry.fetch_status()
+            self.assertTrue(res_retry["api_ok"])
+            self.assertFalse(res_retry["reused_token"])
+            self.assertEqual(res_retry["token"], "fresh_tok_py")
+            self.assertGreater(res_retry["token_expires_at"], future_exp)
+
+            ac_res = client_retry.set_ac_enabled(False)
+            self.assertTrue(ac_res["ok"])
+            self.assertEqual(ac_res["ac_enabled"], 0)
+            self.assertEqual(control_bodies[0]["data"], '[{"ac_switch": false}]')
+
+        # Dual-station chat title updates when OUKITEL SOC shifts >= 5% even if EcoFlow SOC is flat
+        title_state = {
+            "last_chat_title": "🟢 Свет | 100%/50%",
+            "last_title_status": "on",
+            "last_title_soc": 100,
+        }
+        eco_flat = {"grid_status": "on", "soc": 100, "watts_in": 0}
+        ouk_chg = {"grid_status": "on", "soc": 56, "watts_in": 300}
+        with patch("notifier.requests.post") as mock_post:
+            mock_post.return_value.json.return_value = {"ok": True}
+            note = update_chat_title(cfg_ouk_ctrl, title_state, "HYBRID", dtek, eco_flat, False, ouk=ouk_chg)
+        self.assertEqual(note, "updated")
+        self.assertEqual(title_state["last_chat_title"], "🟢 Свет | 100%/56%")
 
 
 if __name__ == "__main__":
