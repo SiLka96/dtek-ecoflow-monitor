@@ -99,7 +99,10 @@ class StateStore:
                 file_obj = files.get(STATE_FILENAME)
                 if not file_obj or not file_obj.get("content"):
                     return default_state()
-                parsed = json.loads(file_obj["content"])
+                raw_content = str(file_obj["content"]).lstrip("\ufeff").strip()
+                if not raw_content:
+                    return default_state()
+                parsed = json.loads(raw_content)
                 return _merge_defaults(parsed)
             except Exception as exc:
                 last_err = exc
