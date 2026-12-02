@@ -1,0 +1,585 @@
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+import requests
+
+from config import Config, redact_text
+from dtek_parser import calculate_hours_off
+
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
+
+
+def is_quiet_hours(now_kyiv: datetime | None = None) -> bool:
+    now = now_kyiv or datetime.now(KYIV_TZ)
+    return 0 <= now.hour < 9
+
+
+def format_duration_minutes(minutes: int | None) -> str:
+    if minutes is None or minutes < 0:
+        return "неизвестно"
+    hrs, mins = divmod(int(minutes), 60)
+    if hrs > 0 and mins > 0:
+        return f"{hrs} ч {mins} мин"
+    if hrs > 0:
+        return f"{hrs} ч"
+    return f"{mins} мин"
+
+
+def translate_dtek_text(text: str | None) -> str:
+    if not text:
+        return ""
+    cleaned = " ".join(str(text).split())
+
+    exact_map = {
+        "Екстрені відключення": "Экстренное отключение",
+        "Екстрене відключення": "Экстренное отключение",
+        "Аварійне відключення": "Аварийное отключение",
+        "Аварійні відключення": "Аварийные отключения",
+        "Стабілізаційні відключення": "Стабилизационное отключение",
+        "Стабілізаційне відключення": "Стабилизационное отключение",
+        "Планові відключення": "Плановое отключение",
+        "Планове відключення": "Плановое отключение",
+        "Електроенергія є": "Свет есть",
+        "Відключень не зафіксовано": "Отключений нет",
+    }
+    if cleaned in exact_map:
+        return exact_map[cleaned]
+
+    replacements = [
+        ("Екстрені відключення (Аварійні)", "Экстренные (аварийные) отключения"),
+        ("Екстрені відключення (Аварійне без застосування графіку погодинних відключень)", "Экстренные отключения (аварийные, без графика)"),
+        ("Екстрені відключення", "Экстренные отключения"),
+        ("Екстрене відключення", "Экстренное отключение"),
+        ("Стабілізаційне відключення за графіком", "Стабилизационное отключение по графику"),
+        ("Стабілізаційні відключення", "Стабилизационные отключения"),
+        ("Стабілізаційне відключення", "Стабилизационное отключение"),
+        ("Планові відключення", "Плановые отключения"),
+        ("Планове відключення", "Плановое отключение"),
+        ("Аварійно-відновлювальні роботи", "Аварийно-восстановительные работы"),
+        ("Аварійні роботи", "Аварийные работы"),
+        ("Планові роботи", "Плановые работы"),
+        ("Планові ремонтні роботи", "Плановые ремонтные работы"),
+        ("Ремонтні роботи", "Ремонтные работы"),
+        ("За графіком", "По графику"),
+        ("за графіком", "по графику"),
+        ("Електроенергія відсутня", "Электроэнергия отсутствует"),
+        ("Електроенергія є", "Электроэнергия есть"),
+        ("Орієнтовний час відновлення", "Ориентировочное время восстановления"),
+        ("Час відновлення", "Время восстановления"),
+        ("Час початку", "Время начала"),
+        ("причина відключення", "причина отключения"),
+        ("Причина", "Причина"),
+        ("Черга", "Очередь"),
+        ("черга", "очередь"),
+        ("відключення", "отключение"),
+        ("Відключення", "Отключение"),
+    ]
+    res = cleaned
+    for ua, ru in replacements:
+        res = res.replace(ua, ru)
+    return res
+
+
+def status_to_ru(status: str) -> str:
+    return {
+        "on": "Свет есть",
+        "stabilization": "Стабилизационное отключение",
+        "planned": "Плановое отключение",
+        "emergency": "Экстренное / аварийное отключение",
+        "outage": "Отключение света",
+        "dtek_unavailable": "Сайт ДТЭК временно недоступен",
+    }.get(status, "Неизвестно")
+
+
+def format_slots(slots: list[dict[str, str]] | None) -> str:
+    if not slots:
+        return "нет"
+    return ", ".join(f"{s['start']}–{s['end']}" for s in slots)
+
+
+def compute_schedule_diff(
+    old_slots: list[dict[str, str]] | None,
+    new_slots: list[dict[str, str]] | None,
+) -> list[str]:
+    old_list = [f"{s['start']}–{s['end']}" for s in (old_slots or [])]
+    new_list = [f"{s['start']}–{s['end']}" for s in (new_slots or [])]
+    removed = [x for x in old_list if x not in new_list]
+    added = [x for x in new_list if x not in old_list]
+    lines: list[str] = []
+    if removed:
+        lines.append(f"➖ <b>Убрали:</b> {', '.join(removed)}")
+    if added:
+        lines.append(f"➕ <b>Добавили:</b> {', '.join(added)}")
+    if not removed and not added and old_list != new_list:
+        lines.append(f"🔄 <b>Было:</b> {', '.join(old_list) or 'нет'} → <b>Стало:</b> {', '.join(new_list) or 'нет'}")
+    return lines
+
+
+def format_ecoflow_line(eco: dict[str, Any] | None, include_voltage: bool = False) -> str:
+    if not eco:
+        return ""
+    gs = eco.get("grid_status")
+    if gs == "offline":
+        return "🔋 <b>EcoFlow:</b> нет связи с облаком"
+
+    soc = eco.get("soc")
+    soc_str = f"{soc}%" if soc is not None else "?%"
+    w_in = eco.get("watts_in")
+    w_out = eco.get("watts_out")
+    rem = eco.get("remain_minutes")
+    vol = eco.get("ac_in_vol_v")
+    freq = eco.get("ac_in_freq_hz")
+
+    parts = [f"🔋 <b>EcoFlow:</b> {soc_str}"]
+    if gs == "off":
+        if w_out is not None:
+            parts.append(f"нагрузка {w_out} Вт")
+        if rem is not None:
+            parts.append(f"хватит ~{format_duration_minutes(rem)}")
+    else:
+        if w_in is not None and w_in > 5:
+            parts.append(f"зарядка {w_in} Вт")
+        if w_out is not None:
+            parts.append(f"нагрузка {w_out} Вт")
+        if include_voltage and vol is not None:
+            v_str = f"{vol:.0f} В"
+            if freq is not None:
+                v_str += f" ({freq:.1f} Гц)"
+            parts.append(v_str)
+        if rem is not None and (w_in or 0) > 5:
+            parts.append(f"до цели ~{format_duration_minutes(rem)}")
+    return " · ".join(parts)
+
+
+def format_dtek_block(dtek: dict[str, Any] | None, include_schedule: bool = True) -> list[str]:
+    if not dtek:
+        return ["⚡ <b>ДТЭК:</b> нет данных"]
+
+    status = dtek.get("status", "dtek_unavailable")
+    queue_ru = translate_dtek_text(dtek.get("queue"))
+    queue_suffix = f" ({queue_ru})" if queue_ru else ""
+    is_cached = bool(dtek.get("is_cached_fallback"))
+    is_mirror = dtek.get("source") == "mirror"
+
+    if status == "dtek_unavailable":
+        lines = [f"⚡ <b>ДТЭК:</b> сайт временно недоступен (данные из кэша){queue_suffix}"]
+        if include_schedule:
+            today_slots = dtek.get("schedule_today") or []
+            hrs = calculate_hours_off(today_slots)
+            lines.append(f"📅 <b>Сегодня (кэш):</b> {format_slots(today_slots)}")
+            lines.append(f"⏱ <b>Без света сегодня:</b> {hrs:.1f} ч")
+        return lines
+
+    src_note = " <i>(резервное зеркало)</i>" if is_mirror else (" <i>(кэш)</i>" if is_cached else "")
+    lines = [f"⚡ <b>ДТЭК:</b> {status_to_ru(status)}{queue_suffix}{src_note}"]
+    reason = translate_dtek_text(dtek.get("reason_ua"))
+    if reason and reason.lower() != status_to_ru(status).lower():
+        lines.append(f"📝 <b>Детали:</b> {reason}")
+
+    est_end = dtek.get("end_time")
+    start_t = dtek.get("start_time")
+    if status != "on":
+        if start_t and est_end:
+            lines.append(f"🕒 <b>Интервал:</b> {start_t} – {est_end}")
+        elif est_end:
+            lines.append(f"🕒 <b>Ожидаемое включение:</b> {est_end}")
+
+    if include_schedule:
+        today_slots = dtek.get("schedule_today") or []
+        hrs_today = calculate_hours_off(today_slots)
+        lines.append(f"📅 <b>Сегодня:</b> {format_slots(today_slots)} (<b>{hrs_today:.1f} ч</b>)")
+        tomorrow_slots = dtek.get("schedule_tomorrow")
+        if tomorrow_slots:
+            hrs_tmrw = calculate_hours_off(tomorrow_slots)
+            lines.append(f"🗓 <b>Завтра:</b> {format_slots(tomorrow_slots)} (<b>{hrs_tmrw:.1f} ч</b>)")
+    return lines
+
+
+def build_pinned_dashboard(
+    mode: str,
+    dtek: dict[str, Any] | None,
+    eco: dict[str, Any] | None,
+    now_kyiv: datetime | None = None,
+    voltage_anomaly: bool = False,
+) -> str:
+    now = now_kyiv or datetime.now(KYIV_TZ)
+    dtek_status = (dtek or {}).get("status", "dtek_unavailable")
+    eco_grid = (eco or {}).get("grid_status") if eco else None
+
+    if mode == "HYBRID" and eco_grid in ("on", "off"):
+        if eco_grid == "off":
+            header = "🔴 <b>Света нет</b>"
+        elif voltage_anomaly:
+            header = "⚡ <b>Свет есть (опасное напряжение!)</b>"
+        elif dtek_status == "emergency":
+            header = "⚠️ <b>Экстренные отключения (пока со светом)</b>"
+        else:
+            header = "🟢 <b>Свет есть</b>"
+    else:
+        if dtek_status == "emergency":
+            header = "⚠️ <b>Экстренное / аварийное отключение</b>"
+        elif dtek_status in ("stabilization", "planned", "outage"):
+            header = "🔴 <b>Света нет (по данным ДТЭК)</b>"
+        elif dtek_status == "on":
+            header = "🟢 <b>Свет есть (по данным ДТЭК)</b>"
+        else:
+            header = "🟡 <b>Сайт ДТЭК временно недоступен</b>"
+
+    lines = [header, ""]
+    lines.extend(format_dtek_block(dtek, include_schedule=True))
+
+    if dtek and not dtek.get("schedule_tomorrow") and dtek_status != "dtek_unavailable":
+        lines.append("🗓 <b>Завтра:</b> ещё не опубликован")
+
+    if mode == "HYBRID" and eco:
+        lines.append("")
+        lines.append(format_ecoflow_line(eco, include_voltage=True))
+
+    lines.append("")
+    lines.append(f"🕒 <i>Обновлено: {now.strftime('%d.%m %H:%M')} (Киев)</i>")
+    return "\n".join(lines)
+
+
+def determine_chat_title(
+    mode: str,
+    dtek: dict[str, Any] | None,
+    eco: dict[str, Any] | None,
+    voltage_anomaly: bool = False,
+) -> tuple[str, str, int | None, bool]:
+    """
+    Returns (target_title, status_key, soc, is_dynamic_soc_phase).
+    """
+    dtek_status = (dtek or {}).get("status", "dtek_unavailable")
+
+    if mode == "HYBRID" and eco:
+        gs = eco.get("grid_status")
+        soc = eco.get("soc")
+        soc_str = f"{soc}%" if soc is not None else "?%"
+        is_charging = gs == "on" and (eco.get("watts_in") or 0) > 5
+        dynamic_soc = gs == "off" or is_charging
+
+        if gs == "offline":
+            return f"📡 Нет связи | {soc_str}", "offline", soc, False
+        if gs == "on" and voltage_anomaly:
+            return f"⚡ Напряжение! | {soc_str}", "voltage", soc, dynamic_soc
+        if dtek_status == "emergency":
+            return f"⚠️ Авария | {soc_str}", "emergency", soc, dynamic_soc
+        if gs == "off":
+            return f"🔴 Свет | {soc_str}", "off", soc, True
+        return f"🟢 Свет | {soc_str}", "on", soc, dynamic_soc
+
+    if dtek_status == "emergency":
+        return "⚠️ Экстренные (ДТЭК)", "emergency", None, False
+    if dtek_status in ("stabilization", "planned", "outage"):
+        return "🔴 Нет света (ДТЭК)", "off", None, False
+    if dtek_status == "on":
+        return "🟢 Свет (ДТЭК)", "on", None, False
+    return "🟡 ДТЭК недоступен", "unavailable", None, False
+
+
+def build_pre_outage_warning(slot: dict[str, str], dtek: dict[str, Any], eco: dict[str, Any] | None) -> str:
+    hrs = calculate_hours_off(dtek.get("schedule_today"))
+    lines = [
+        "⚠️ <b>Через ~30 мин запланировано отключение света</b>",
+        f"🕒 Слот: <b>{slot['start']} – {slot['end']}</b> (включение ориентировочно в {slot['end']})",
+    ]
+    if dtek.get("schedule_today"):
+        lines.append(f"📅 График на сегодня: {format_slots(dtek['schedule_today'])} ({hrs:.1f} ч)")
+    eco_line = format_ecoflow_line(eco)
+    if eco_line:
+        lines.append(eco_line)
+    return "\n".join(lines)
+
+
+def build_outage_canceled_message(slot: dict[str, str], dtek: dict[str, Any], eco: dict[str, Any] | None) -> str:
+    hrs = calculate_hours_off(dtek.get("schedule_today"))
+    lines = [
+        f"✅ <b>Запланированное отключение в {slot['start']} отменено</b>",
+        "💡 По данным ДТЭК свет остаётся.",
+        f"📅 График на сегодня: {format_slots(dtek.get('schedule_today'))} ({hrs:.1f} ч)",
+    ]
+    eco_line = format_ecoflow_line(eco)
+    if eco_line:
+        lines.append(eco_line)
+    return "\n".join(lines)
+
+
+def build_grid_off_message(dtek: dict[str, Any] | None, eco: dict[str, Any]) -> str:
+    lines = ["🔴 <b>Свет пропал</b>"]
+    lines.extend(format_dtek_block(dtek, include_schedule=True))
+    eco_line = format_ecoflow_line(eco)
+    if eco_line:
+        lines.append(eco_line)
+    return "\n".join(lines)
+
+
+def build_grid_on_message(duration_minutes: int | None, dtek: dict[str, Any] | None, eco: dict[str, Any]) -> str:
+    lines = ["🟢 <b>Свет появился</b>"]
+    if duration_minutes is not None:
+        lines.append(f"⏱ Отключение длилось: <b>{format_duration_minutes(duration_minutes)}</b>")
+    eco_line = format_ecoflow_line(eco)
+    if eco_line:
+        lines.append(eco_line)
+    if dtek and dtek.get("schedule_today"):
+        hrs = calculate_hours_off(dtek["schedule_today"])
+        lines.append(f"📅 <b>График сегодня:</b> {format_slots(dtek['schedule_today'])} ({hrs:.1f} ч)")
+    return "\n".join(lines)
+
+
+def build_low_soc_message(eco: dict[str, Any], critical: bool) -> str:
+    soc = eco.get("soc", "?")
+    min_dsg = eco.get("min_dsg_soc", 20)
+    header = (
+        f"🚨 <b>Критический заряд EcoFlow: {soc}%</b>"
+        if critical
+        else f"🟡 <b>Низкий заряд EcoFlow: {soc}%</b>"
+    )
+    lines = [header, f"⚙️ Нижний порог разряда: {min_dsg}%"]
+    eco_line = format_ecoflow_line(eco)
+    if eco_line:
+        lines.append(eco_line)
+    return "\n".join(lines)
+
+
+def build_voltage_alert_message(vol_v: float, freq_hz: float | None, restored: bool, eco: dict[str, Any]) -> str:
+    freq_str = f" · {freq_hz:.1f} Гц" if freq_hz is not None else ""
+    if restored:
+        header = f"✅ <b>Напряжение в сети в норме: {vol_v:.0f} В</b>"
+    else:
+        header = f"⚡ <b>Опасное напряжение в сети: {vol_v:.0f} В</b>"
+    lines = [header + freq_str]
+    eco_line = format_ecoflow_line(eco)
+    if eco_line:
+        lines.append(eco_line)
+    return "\n".join(lines)
+
+
+def build_offline_message(is_offline: bool, eco: dict[str, Any] | None = None, dtek: dict[str, Any] | None = None) -> str:
+    if is_offline:
+        return "\n".join([
+            "📡 <b>EcoFlow не в сети (10+ мин)</b>",
+            "Возможно, пропал интернет у провайдера или станция разрядилась/выключена.",
+        ])
+    lines = ["📡 <b>EcoFlow снова в сети</b>"]
+    eco_line = format_ecoflow_line(eco)
+    if eco_line:
+        lines.append(eco_line)
+    if dtek and dtek.get("status"):
+        lines.append(f"⚡ <b>ДТЭК:</b> {status_to_ru(dtek['status'])}")
+    return "\n".join(lines)
+
+
+def build_dtek_change_message(
+    dtek: dict[str, Any],
+    eco: dict[str, Any] | None,
+    prev_status: str | None,
+    old_today_slots: list[dict[str, str]] | None = None,
+) -> str:
+    status = dtek.get("status", "")
+    if status == "emergency" and prev_status != "emergency":
+        header = "🚨 <b>ДТЭК: экстренное отключение света</b>"
+    elif status == "on" and prev_status and prev_status != "on":
+        header = "✅ <b>ДТЭК: свет по графику / отключение завершено</b>"
+    elif status != prev_status and status != "on":
+        header = f"🔴 <b>ДТЭК: {status_to_ru(status).lower()}</b>"
+    elif status != prev_status:
+        header = f"📢 <b>ДТЭК: {status_to_ru(status).lower()}</b>"
+    else:
+        header = "📅 <b>ДТЭК: обновился график отключений</b>"
+
+    lines = [header]
+    lines.extend(format_dtek_block(dtek, include_schedule=True))
+
+    new_today_slots = dtek.get("schedule_today") or []
+    if old_today_slots is not None and old_today_slots != new_today_slots:
+        diff_lines = compute_schedule_diff(old_today_slots, new_today_slots)
+        if diff_lines:
+            lines.extend(diff_lines)
+        old_hrs = calculate_hours_off(old_today_slots)
+        new_hrs = calculate_hours_off(new_today_slots)
+        if old_hrs != new_hrs:
+            lines.append(f"⏱ <b>Всего без света сегодня:</b> {new_hrs:.1f} ч (было {old_hrs:.1f} ч)")
+        else:
+            lines.append(f"⏱ <b>Всего без света сегодня:</b> {new_hrs:.1f} ч")
+
+    eco_line = format_ecoflow_line(eco)
+    if eco_line:
+        lines.append(eco_line)
+    return "\n".join(lines)
+
+
+def build_tomorrow_schedule_message(dtek: dict[str, Any]) -> str:
+    slots = dtek.get("schedule_tomorrow") or []
+    hrs = calculate_hours_off(slots)
+    queue_ru = translate_dtek_text(dtek.get("queue"))
+    queue_str = f" ({queue_ru})" if queue_ru else ""
+    return "\n".join([
+        f"🗓 <b>Опубликован график на завтра{queue_str}</b>",
+        f"📅 <b>Слоты:</b> {format_slots(slots)}",
+        f"⏱ <b>Всего без света завтра:</b> {hrs:.1f} ч",
+    ])
+
+
+def build_group_changed_message(prev_group: str, new_group: str) -> str:
+    return "\n".join([
+        "🔄 <b>ДТЭК изменил очередь (группу) дома</b>",
+        f"Была: <b>{prev_group}</b> → Стала: <b>{new_group}</b>",
+    ])
+
+
+def build_tg_channel_alert_message(alert: dict[str, Any]) -> str:
+    return "\n".join([
+        "📣 <b>Срочное сообщение канала ДТЭК (Одесса)</b>",
+        alert["summary_ru"],
+        f"🔗 <a href=\"{alert['url']}\">Открыть пост в @dtek_ua</a>",
+    ])
+
+
+def build_force_report_message(mode: str, dtek: dict[str, Any] | None, eco: dict[str, Any] | None) -> str:
+    lines = ["📊 <b>Сводка по свету (Одесса)</b>"]
+    lines.extend(format_dtek_block(dtek, include_schedule=True))
+    if mode == "HYBRID" and eco:
+        lines.append(format_ecoflow_line(eco, include_voltage=True))
+    return "\n".join(lines)
+
+
+def send_telegram_message(
+    cfg: Config,
+    html_text: str,
+    reply_to_message_id: int | None = None,
+    disable_notification: bool | None = None,
+) -> int | None:
+    if not cfg.telegram_bot_token or not cfg.telegram_chat_id:
+        raise RuntimeError("Telegram credentials are missing")
+
+    url = f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage"
+    silent = is_quiet_hours() if disable_notification is None else disable_notification
+    payload: dict[str, Any] = {
+        "chat_id": cfg.telegram_chat_id,
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_notification": silent,
+        "disable_web_page_preview": True,
+    }
+    if reply_to_message_id is not None:
+        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["allow_sending_without_reply"] = True
+
+    try:
+        resp = requests.post(url, json=payload, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram API error code: {data.get('error_code')}")
+        return (data.get("result") or {}).get("message_id")
+    except Exception as exc:
+        raise RuntimeError(f"Failed to send Telegram message: {redact_text(str(exc), cfg)}")
+
+
+def update_pinned_dashboard(
+    cfg: Config,
+    pinned_message_id: int | None,
+    dashboard_html: str,
+) -> tuple[int | None, str]:
+    """
+    Edit existing pinned dashboard or create & pin a new silent message.
+    Returns (pinned_message_id, status_note).
+    """
+    base = f"https://api.telegram.org/bot{cfg.telegram_bot_token}"
+    if pinned_message_id is not None:
+        try:
+            resp = requests.post(
+                f"{base}/editMessageText",
+                json={
+                    "chat_id": cfg.telegram_chat_id,
+                    "message_id": int(pinned_message_id),
+                    "text": dashboard_html,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+                timeout=15,
+            )
+            data = resp.json() if resp.content else {}
+            if data.get("ok"):
+                return int(pinned_message_id), "edited"
+            desc = str(data.get("description") or "").lower()
+            if "message is not modified" in desc:
+                return int(pinned_message_id), "unchanged"
+            # If deleted/invalid, fall through to creating a new pinned message
+        except Exception:
+            return int(pinned_message_id), "edit_error"
+
+    try:
+        new_id = send_telegram_message(cfg, dashboard_html, disable_notification=True)
+        if new_id is not None:
+            try:
+                pin_resp = requests.post(
+                    f"{base}/pinChatMessage",
+                    json={
+                        "chat_id": cfg.telegram_chat_id,
+                        "message_id": int(new_id),
+                        "disable_notification": True,
+                    },
+                    timeout=15,
+                )
+                pin_data = pin_resp.json() if pin_resp.content else {}
+                if pin_data.get("ok"):
+                    return int(new_id), "pinned_new"
+                return int(new_id), "created_no_pin_rights"
+            except Exception:
+                return int(new_id), "created_pin_failed"
+    except Exception:
+        pass
+    return pinned_message_id, "dashboard_failed"
+
+
+def update_chat_title(
+    cfg: Config,
+    state: dict[str, Any],
+    mode: str,
+    dtek: dict[str, Any] | None,
+    eco: dict[str, Any] | None,
+    voltage_anomaly: bool = False,
+) -> str:
+    """
+    Safely update Telegram group title when status changes or SOC shifts >= 5%.
+    Returns anonymized status note.
+    """
+    new_title, status_key, soc, dynamic_soc = determine_chat_title(mode, dtek, eco, voltage_anomaly)
+    last_title = state.get("last_chat_title")
+    last_status = state.get("last_title_status")
+    last_soc = state.get("last_title_soc")
+
+    if new_title == last_title:
+        return "unchanged"
+
+    status_changed = status_key != last_status
+    soc_shifted = (
+        dynamic_soc
+        and soc is not None
+        and (last_soc is None or abs(int(soc) - int(last_soc)) >= 5)
+    )
+    if last_title is not None and not status_changed and not soc_shifted:
+        return "throttled"
+
+    url = f"https://api.telegram.org/bot{cfg.telegram_bot_token}/setChatTitle"
+    try:
+        resp = requests.post(
+            url,
+            json={"chat_id": cfg.telegram_chat_id, "title": new_title},
+            timeout=15,
+        )
+        data = resp.json() if resp.content else {}
+        if data.get("ok"):
+            state["last_chat_title"] = new_title
+            state["last_title_status"] = status_key
+            state["last_title_soc"] = soc
+            return "updated"
+        code = data.get("error_code")
+        if code in (400, 403):
+            return "no_rights"
+        if code == 429:
+            return "rate_limited"
+        return f"err_{code}"
+    except Exception:
+        return "title_error"

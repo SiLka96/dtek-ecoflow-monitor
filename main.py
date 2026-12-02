@@ -1,0 +1,412 @@
+import argparse
+import hashlib
+import json
+import sys
+import time
+from datetime import datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from config import load_config, redact_text
+from dtek_parser import fetch_dtek_status
+from dtek_tg_monitor import check_dtek_telegram_channel
+from ecoflow_client import EcoFlowClient
+from ecoflow_controller import apply_ecoflow_actions
+from notifier import (
+    build_dtek_change_message,
+    build_force_report_message,
+    build_grid_off_message,
+    build_grid_on_message,
+    build_group_changed_message,
+    build_low_soc_message,
+    build_offline_message,
+    build_outage_canceled_message,
+    build_pinned_dashboard,
+    build_pre_outage_warning,
+    build_tg_channel_alert_message,
+    build_tomorrow_schedule_message,
+    build_voltage_alert_message,
+    send_telegram_message,
+    update_chat_title,
+    update_pinned_dashboard,
+)
+from state_store import StateStore
+
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
+
+
+def _parse_hhmm(date_str: str, hhmm: str) -> datetime | None:
+    try:
+        base_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        if hhmm == "24:00":
+            return datetime.combine(base_date + timedelta(days=1), datetime.min.time(), tzinfo=KYIV_TZ)
+        hour, minute = map(int, hhmm.split(":"))
+        return datetime(base_date.year, base_date.month, base_date.day, hour, minute, tzinfo=KYIV_TZ)
+    except Exception:
+        return None
+
+
+def _collect_slots_with_dt(dtek: dict[str, Any] | None, now_kyiv: datetime) -> list[dict[str, Any]]:
+    if not dtek:
+        return []
+    today_str = dtek.get("date_today") or now_kyiv.strftime("%Y-%m-%d")
+    tomorrow_str = dtek.get("date_tomorrow") or (now_kyiv + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    collected: list[dict[str, Any]] = []
+    for date_str, key in ((today_str, "schedule_today"), (tomorrow_str, "schedule_tomorrow")):
+        for slot in dtek.get(key) or []:
+            start_str = slot.get("start")
+            end_str = slot.get("end")
+            if not start_str or not end_str:
+                continue
+            start_dt = _parse_hhmm(date_str, start_str)
+            end_dt = _parse_hhmm(date_str, end_str)
+            if not start_dt or not end_dt:
+                continue
+            if end_dt <= start_dt:
+                end_dt += timedelta(days=1)
+            slot_id = slot.get("slot_id") or f"{date_str}_{start_str}-{end_str}"
+            collected.append({
+                "slot_id": slot_id,
+                "date": date_str,
+                "start": start_str,
+                "end": end_str,
+                "start_dt": start_dt,
+                "end_dt": end_dt,
+            })
+    return collected
+
+
+def _find_upcoming_slot(
+    dtek: dict[str, Any] | None,
+    now_kyiv: datetime,
+    min_minutes: float = 20.0,
+    max_minutes: float = 40.0,
+) -> dict[str, Any] | None:
+    for item in _collect_slots_with_dt(dtek, now_kyiv):
+        delta_min = (item["start_dt"] - now_kyiv).total_seconds() / 60.0
+        if min_minutes <= delta_min <= max_minutes:
+            return item
+    return None
+
+
+def _has_warned_slot_approaching(
+    warned_ids: list[str],
+    dtek_cache: dict[str, Any] | None,
+    now_kyiv: datetime,
+) -> bool:
+    if not warned_ids or not dtek_cache:
+        return False
+    warned_set = set(warned_ids)
+    for item in _collect_slots_with_dt(dtek_cache, now_kyiv):
+        if item["slot_id"] in warned_set:
+            delta_min = (item["start_dt"] - now_kyiv).total_seconds() / 60.0
+            if -5.0 <= delta_min <= 40.0:
+                return True
+    return False
+
+
+def _dtek_today_signature(dtek: dict[str, Any]) -> str:
+    payload = {
+        "status": dtek.get("status"),
+        "reason_ua": dtek.get("reason_ua") or "",
+        "end_time": dtek.get("end_time") or "",
+        "schedule_today": dtek.get("schedule_today") or [],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _tomorrow_signature(slots: list[dict[str, str]] | None) -> str | None:
+    if not slots:
+        return None
+    raw = json.dumps(slots, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="DTEK Odesa + EcoFlow Monitor")
+    parser.add_argument("--force-report", action="store_true", help="Send full summary immediately")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    mode = cfg.mode
+    store = StateStore(cfg)
+    state = store.load()
+
+    now_ts = time.time()
+    now_kyiv = datetime.now(KYIV_TZ)
+    notification_sent = False
+
+    def _notify(html_text: str, reply_to: int | None = None) -> int | None:
+        nonlocal notification_sent
+        msg_id = send_telegram_message(cfg, html_text, reply_to_message_id=reply_to)
+        notification_sent = True
+        return msg_id
+
+    eco_data: dict[str, Any] | None = None
+    eco_transition_to_off = False
+    eco_transition_to_on = False
+    eco_outage_duration_min: int | None = None
+    eco_log_status = "disabled"
+
+    # 1. EcoFlow check in HYBRID mode
+    if mode == "HYBRID":
+        eco_data = EcoFlowClient(cfg).fetch_status()
+        eco_state = state["ecoflow"]
+        prev_grid = eco_state.get("grid_status")
+        curr_grid = eco_data.get("grid_status", "offline")
+        eco_log_status = curr_grid
+
+        if curr_grid == "offline":
+            eco_state["offline_streak"] = int(eco_state.get("offline_streak", 0)) + 1
+            if eco_state["offline_streak"] >= 2 and not eco_state.get("offline_notified"):
+                _notify(build_offline_message(is_offline=True))
+                eco_state["offline_notified"] = True
+                eco_state["grid_status"] = "offline"
+        else:
+            was_offline_notified = bool(eco_state.get("offline_notified"))
+            eco_state["offline_streak"] = 0
+            eco_state["offline_notified"] = False
+
+            if was_offline_notified:
+                _notify(build_offline_message(is_offline=False, eco=eco_data, dtek=state.get("dtek_cache")))
+
+            if prev_grid == "on" and curr_grid == "off":
+                eco_transition_to_off = True
+                eco_state["outage_started_ts"] = now_ts
+                eco_state["warned_low_30"] = False
+                eco_state["warned_low_23"] = False
+            elif prev_grid == "off" and curr_grid == "on":
+                eco_transition_to_on = True
+                started_ts = eco_state.get("outage_started_ts")
+                if started_ts:
+                    eco_outage_duration_min = max(1, int(round((now_ts - float(started_ts)) / 60.0)))
+                eco_state["outage_started_ts"] = None
+                eco_state["warned_low_30"] = False
+                eco_state["warned_low_23"] = False
+
+            eco_state["grid_status"] = curr_grid
+            if eco_data.get("soc") is not None:
+                eco_state["last_soc"] = eco_data["soc"]
+
+            # Voltage quality monitor when grid 220V is ON
+            vol = eco_data.get("ac_in_vol_v")
+            freq = eco_data.get("ac_in_freq_hz")
+            if curr_grid == "on" and vol is not None:
+                in_anomaly = bool(eco_state.get("voltage_anomaly"))
+                if (vol < 195.0 or vol > 250.0) and not in_anomaly:
+                    _notify(build_voltage_alert_message(vol, freq, restored=False, eco=eco_data))
+                    eco_state["voltage_anomaly"] = True
+                elif in_anomaly and (205.0 <= vol <= 245.0):
+                    _notify(build_voltage_alert_message(vol, freq, restored=True, eco=eco_data))
+                    eco_state["voltage_anomaly"] = False
+
+            # Low SOC alerts while running on battery
+            if curr_grid == "off" and eco_data.get("soc") is not None:
+                soc = int(eco_data["soc"])
+                min_dsg = int(eco_data.get("min_dsg_soc", 20))
+                if soc <= min_dsg + 3 and not eco_state.get("warned_low_23"):
+                    _notify(build_low_soc_message(eco_data, critical=True), reply_to=state.get("active_outage_message_id"))
+                    eco_state["warned_low_23"] = True
+                    eco_state["warned_low_30"] = True
+                elif soc <= min_dsg + 10 and not eco_state.get("warned_low_30"):
+                    _notify(build_low_soc_message(eco_data, critical=False), reply_to=state.get("active_outage_message_id"))
+                    eco_state["warned_low_30"] = True
+
+    # 2. Early monitor of official @dtek_ua Telegram channel
+    new_tg_post_id, tg_alerts = check_dtek_telegram_channel(state.get("last_dtek_tg_post_id"))
+    state["last_dtek_tg_post_id"] = new_tg_post_id
+    for tg_alert in tg_alerts:
+        _notify(build_tg_channel_alert_message(tg_alert))
+
+    # 3. Decide whether to query DTEK via Playwright
+    dtek_cache = state.get("dtek_cache")
+    last_dtek_ts = state.get("last_dtek_check_ts")
+    interval_sec = (29.5 * 60) if mode == "HYBRID" else (14.5 * 60)
+    time_due = last_dtek_ts is None or (now_ts - float(last_dtek_ts)) >= interval_sec
+
+    cached_upcoming = _find_upcoming_slot(dtek_cache, now_kyiv, 20.0, 40.0)
+    approaching_warned = _has_warned_slot_approaching(
+        state.get("warned_slot_ids") or [],
+        dtek_cache,
+        now_kyiv,
+    )
+
+    need_dtek = bool(
+        args.force_report
+        or dtek_cache is None
+        or eco_transition_to_off
+        or tg_alerts
+        or cached_upcoming is not None
+        or approaching_warned
+        or time_due
+    )
+
+    dtek_log_status = "cached"
+    fallback_gpv = (dtek_cache or {}).get("gpv_key") or (
+        f"GPV{state['dtek_group']}" if state.get("dtek_group") else None
+    )
+
+    if need_dtek:
+        dtek_fresh = fetch_dtek_status(cfg, fallback_gpv_key=fallback_gpv)
+        state["last_dtek_check_ts"] = now_ts
+
+        if dtek_fresh.get("status") == "dtek_unavailable":
+            dtek_log_status = "unavailable"
+            merged = dict(dtek_cache or {})
+            merged["status"] = "dtek_unavailable"
+            merged["is_cached_fallback"] = True
+            dtek_cache = merged
+            state["dtek_cache"] = dtek_cache
+        else:
+            dtek_log_status = "mirror" if dtek_fresh.get("source") == "mirror" else "ok"
+
+            # Track group/queue change
+            new_group = dtek_fresh.get("group_num") or ""
+            prev_group = state.get("dtek_group") or ""
+            if new_group:
+                if prev_group and prev_group != new_group and not args.force_report:
+                    _notify(build_group_changed_message(prev_group, new_group))
+                state["dtek_group"] = new_group
+
+            prev_status = dtek_cache.get("status") if isinstance(dtek_cache, dict) else None
+            old_today_slots = dtek_cache.get("schedule_today") if isinstance(dtek_cache, dict) else None
+            prev_sig = state.get("last_dtek_signature")
+            new_sig = _dtek_today_signature(dtek_fresh)
+
+            # Check if any previously warned slot was canceled by DTEK
+            fresh_slots = _collect_slots_with_dt(dtek_fresh, now_kyiv)
+            fresh_slot_ids = {s["slot_id"] for s in fresh_slots}
+            prev_slots_map = {
+                s["slot_id"]: s
+                for s in _collect_slots_with_dt(dtek_cache, now_kyiv)
+            }
+
+            warned_ids: list[str] = list(state.get("warned_slot_ids") or [])
+            canceled_ids: list[str] = list(state.get("canceled_slot_ids") or [])
+            canceled_set = set(canceled_ids)
+
+            for wid in warned_ids:
+                if wid in canceled_set:
+                    continue
+                old_slot = prev_slots_map.get(wid)
+                if old_slot:
+                    delta_min = (old_slot["start_dt"] - now_kyiv).total_seconds() / 60.0
+                    if -5.0 <= delta_min <= 45.0 and wid not in fresh_slot_ids:
+                        _notify(
+                            build_outage_canceled_message(old_slot, dtek_fresh, eco_data),
+                            reply_to=state.get("active_outage_message_id"),
+                        )
+                        state["active_outage_message_id"] = None
+                        canceled_ids.append(wid)
+                        canceled_set.add(wid)
+
+            # Check 30-min pre-outage warning on confirmed fresh schedule
+            upcoming_fresh = _find_upcoming_slot(dtek_fresh, now_kyiv, 20.0, 40.0)
+            warned_set = set(warned_ids)
+            if upcoming_fresh and upcoming_fresh["slot_id"] not in warned_set:
+                light_currently_on = (
+                    dtek_fresh.get("status") == "on"
+                    and (mode == "DTEK_ONLY" or (eco_data and eco_data.get("grid_status") != "off"))
+                )
+                if light_currently_on:
+                    msg_id = _notify(build_pre_outage_warning(upcoming_fresh, dtek_fresh, eco_data))
+                    if state.get("active_outage_message_id") is None and msg_id is not None:
+                        state["active_outage_message_id"] = msg_id
+                    warned_ids.append(upcoming_fresh["slot_id"])
+
+            state["warned_slot_ids"] = warned_ids
+            state["canceled_slot_ids"] = canceled_ids
+
+            # Notify on DTEK status / today's schedule changes (using reply thread when active outage exists)
+            if prev_sig is not None and new_sig != prev_sig and not eco_transition_to_off and not args.force_report:
+                curr_dtek_status = dtek_fresh.get("status")
+                active_reply = state.get("active_outage_message_id")
+                sent_id = _notify(
+                    build_dtek_change_message(dtek_fresh, eco_data, prev_status, old_today_slots),
+                    reply_to=active_reply,
+                )
+                if curr_dtek_status in ("stabilization", "planned", "emergency", "outage"):
+                    if active_reply is None and sent_id is not None:
+                        state["active_outage_message_id"] = sent_id
+                elif curr_dtek_status == "on" and mode == "DTEK_ONLY":
+                    state["active_outage_message_id"] = None
+
+            # Notify once when tomorrow's schedule is newly published or changed
+            tmrw_sig = _tomorrow_signature(dtek_fresh.get("schedule_tomorrow"))
+            if tmrw_sig is not None and tmrw_sig != state.get("last_tomorrow_hash"):
+                if not args.force_report:
+                    _notify(build_tomorrow_schedule_message(dtek_fresh))
+                state["last_tomorrow_hash"] = tmrw_sig
+
+            state["last_dtek_signature"] = new_sig
+            state["dtek_cache"] = dtek_fresh
+            dtek_cache = dtek_fresh
+
+    # 4. HYBRID real grid transitions
+    if eco_transition_to_off and eco_data is not None:
+        msg_id = _notify(
+            build_grid_off_message(dtek_cache, eco_data),
+            reply_to=state.get("active_outage_message_id"),
+        )
+        if state.get("active_outage_message_id") is None and msg_id is not None:
+            state["active_outage_message_id"] = msg_id
+    elif eco_transition_to_on and eco_data is not None:
+        _notify(
+            build_grid_on_message(eco_outage_duration_min, dtek_cache, eco_data),
+            reply_to=state.get("active_outage_message_id"),
+        )
+        state["active_outage_message_id"] = None
+
+    # 5. EcoFlow Auto-Control (guarded by ECOFLOW_AUTO_CONTROL=false by default)
+    ctrl_notes: list[str] = []
+    if mode == "HYBRID" and eco_data is not None:
+        slots_with_dt = _collect_slots_with_dt(dtek_cache, now_kyiv)
+        ctrl_notes = apply_ecoflow_actions(
+            cfg,
+            eco_data,
+            slots_with_dt,
+            now_kyiv,
+            state["ecoflow"]["auto_ctrl"],
+        )
+        if ctrl_notes and not args.force_report:
+            _notify("\n".join(ctrl_notes))
+
+    # 6. Manual --force-report
+    if args.force_report:
+        report_text = build_force_report_message(mode, dtek_cache, eco_data)
+        if ctrl_notes:
+            report_text += "\n" + "\n".join(ctrl_notes)
+        _notify(report_text)
+
+    # 7. Always silently update Pinned Live Dashboard & Group Chat Title
+    voltage_anomaly = bool(state["ecoflow"].get("voltage_anomaly"))
+    dashboard_html = build_pinned_dashboard(mode, dtek_cache, eco_data, now_kyiv, voltage_anomaly)
+    new_pinned_id, dash_note = update_pinned_dashboard(cfg, state.get("pinned_message_id"), dashboard_html)
+    state["pinned_message_id"] = new_pinned_id
+
+    title_note = update_chat_title(cfg, state, mode, dtek_cache, eco_data, voltage_anomaly)
+
+    state["last_mode"] = mode
+    store.save(state)
+
+    print(
+        f"Mode: {mode} | DTEK: {dtek_log_status} | EcoFlow: {eco_log_status} | "
+        f"Dashboard: {dash_note} | Title: {title_note} | "
+        f"AutoCtrl: {len(ctrl_notes)} | Notification sent: {notification_sent}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        cfg_safe = None
+        try:
+            cfg_safe = load_config()
+        except Exception:
+            pass
+        print(f"ERROR: {type(exc).__name__}: {redact_text(str(exc), cfg_safe)}", file=sys.stderr)
+        sys.exit(1)
