@@ -249,11 +249,6 @@ def fetch_dtek_status(cfg: Config, fallback_gpv_key: str | None = None) -> dict[
                 locale="uk-UA",
                 timezone_id="Europe/Kyiv",
                 viewport={"width": 1280, "height": 720},
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/131.0.0.0 Safari/537.36"
-                ),
             )
             context.add_init_script(
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
@@ -270,6 +265,7 @@ def fetch_dtek_status(cfg: Config, fallback_gpv_key: str | None = None) -> dict[
                         "google-analytics",
                         "doubleclick",
                         "googleadservices",
+                        "hotjar",
                         "facebook",
                     )
                 ):
@@ -278,7 +274,7 @@ def fetch_dtek_status(cfg: Config, fallback_gpv_key: str | None = None) -> dict[
                     route.continue_()
 
             page.route("**/*", _route_filter)
-            page.goto(DTEK_URL, wait_until="domcontentloaded", timeout=45000)
+            page.goto(DTEK_URL, wait_until="load", timeout=45000)
             page.wait_for_function(
                 "() => typeof DisconSchedule !== 'undefined' && DisconSchedule.fact && DisconSchedule.fact.data",
                 timeout=30000,
