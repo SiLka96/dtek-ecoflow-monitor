@@ -56,6 +56,7 @@ def default_state() -> dict[str, Any]:
             "warned_low_23": False,
             "last_soc": None,
             "ac_enabled": None,
+            "dc_enabled": None,
             "ac_chg_limit": None,
         },
     }

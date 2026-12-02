@@ -28,6 +28,7 @@ import {
   buildDashboardKeyboard,
   buildPinnedDashboard,
   buildScheduleMessage,
+  runWithServiceCleanup,
 } from "../src/core/telegram.js";
 import { handleUpdate } from "../src/core/router.js";
 
@@ -101,7 +102,7 @@ test("Zero-Touch config activation and redaction", () => {
   );
 });
 
-test("Core modules contain zero Node/CF imports and zero DC-off logic", () => {
+test("Core modules contain zero Node/CF imports and EcoFlow has zero DC-off logic", () => {
   const coreFiles = fs.readdirSync(CORE_DIR).filter((f) => f.endsWith(".js"));
   assert.ok(coreFiles.length >= 6);
   for (const file of coreFiles) {
@@ -110,16 +111,12 @@ test("Core modules contain zero Node/CF imports and zero DC-off logic", () => {
     assert.doesNotMatch(content, /from\s+["']node:/);
     assert.doesNotMatch(content, /process\.env/);
   }
-  const allSrcFiles = [
-    ...coreFiles.map((f) => path.join(CORE_DIR, f)),
-    path.join(SRC_DIR, "index.js"),
-  ];
-  for (const fullPath of allSrcFiles) {
+  const ecoFiles = [path.join(CORE_DIR, "ecoflow.js"), path.join(CORE_DIR, "router.js")];
+  for (const fullPath of ecoFiles) {
     const content = fs.readFileSync(fullPath, "utf8");
     assert.doesNotMatch(content, /dcOutCfg/i);
     assert.doesNotMatch(content, /cfgDcOutSwitch/i);
     assert.doesNotMatch(content, /dcOutSwitch/i);
-    assert.doesNotMatch(content, /dc_switch/i);
     assert.doesNotMatch(content, /usb_switch/i);
   }
 });
@@ -220,18 +217,20 @@ test("Dynamic inline keyboard reflects active stations and pause state", () => {
       OUKITEL_REGION: "eu",
     })
   );
-  const kbActive = buildDashboardKeyboard(cfgAll, { auto_control_paused: false, oukitel: { ac_enabled: 1, ac_chg_limit: 25 } });
-  assert.equal(kbActive.inline_keyboard.length, 6);
+  const kbActive = buildDashboardKeyboard(cfgAll, { auto_control_paused: false, oukitel: { ac_enabled: 1, dc_enabled: 0, ac_chg_limit: 25 } });
+  assert.equal(kbActive.inline_keyboard.length, 7);
   assert.equal(kbActive.inline_keyboard[1][0].callback_data, "cb:ouk_ac_ask");
   assert.match(kbActive.inline_keyboard[1][0].text, /ВКЛ/);
-  assert.equal(kbActive.inline_keyboard[2][0].callback_data, "cb:ouk_chg_25");
-  assert.match(kbActive.inline_keyboard[2][0].text, /^✓/);
-  assert.equal(kbActive.inline_keyboard[3][0].callback_data, "cb:ef_turbo");
-  assert.equal(kbActive.inline_keyboard[4][0].callback_data, "cb:ef_ac_ask");
-  assert.equal(kbActive.inline_keyboard[5][0].text, "🤖 Авто-режим: ВКЛ");
+  assert.equal(kbActive.inline_keyboard[2][0].callback_data, "cb:ouk_dc_ask");
+  assert.match(kbActive.inline_keyboard[2][0].text, /USB \/ 12В Oukitel: ВЫКЛ/);
+  assert.equal(kbActive.inline_keyboard[3][0].callback_data, "cb:ouk_chg_25");
+  assert.match(kbActive.inline_keyboard[3][0].text, /^✓/);
+  assert.equal(kbActive.inline_keyboard[4][0].callback_data, "cb:ef_turbo");
+  assert.equal(kbActive.inline_keyboard[5][0].callback_data, "cb:ef_ac_ask");
+  assert.equal(kbActive.inline_keyboard[6][0].text, "🤖 Авто-режим: ВКЛ");
 
   const kbPaused = buildDashboardKeyboard(cfgAll, { auto_control_paused: true });
-  assert.equal(kbPaused.inline_keyboard[5][0].text, "⏸ Авто-режим: НА ПАУЗЕ");
+  assert.equal(kbPaused.inline_keyboard[6][0].text, "⏸ Авто-режим: НА ПАУЗЕ");
 
   const confirmKb = buildConfirmAcKeyboard("ef", 1);
   assert.equal(confirmKb.inline_keyboard[0][0].callback_data, "cb:ef_ac_confirm");
@@ -677,9 +676,13 @@ test("Full EcoFlow status fetch, cb:refresh_stations, cb:toggle_auto, /status, /
     {
       match: (u) => u.includes("/sendMessage"),
       response: (_u, _m, body) => {
-        sent.push(body);
+        if (body.text !== ".") sent.push(body);
         return { json: { ok: true, result: { message_id: 99 } } };
       },
+    },
+    {
+      match: (u) => u.includes("/deleteMessage"),
+      response: { json: { ok: true, result: true } },
     },
     {
       match: (u) => u.includes("/answerCallbackQuery"),
@@ -835,6 +838,10 @@ test("Concurrency & error safety: DTEK_ONLY refresh avoids redundant Gist PATCH,
     },
     {
       match: (u) => u.includes("/pinChatMessage"),
+      response: { json: { ok: true, result: true } },
+    },
+    {
+      match: (u) => u.includes("/deleteMessage"),
       response: { json: { ok: true, result: true } },
     },
   ]);
@@ -1041,6 +1048,7 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
               { resourceCode: "total_output_power", dataType: "INT", resourceValce: "42" },
               { resourceCode: "remain_time", dataType: "INT", resourceValce: "5940" },
               { resourceCode: "ac_switch", dataType: "BOOL", resourceValce: String(acState) },
+              { resourceCode: "dc_switch", dataType: "BOOL", resourceValce: "false" },
             ],
           },
         },
@@ -1078,9 +1086,13 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
     {
       match: (u) => u.includes("/sendMessage"),
       response: (_u, _m, body) => {
-        sent.push(body);
+        if (body.text !== ".") sent.push(body);
         return { json: { ok: true, result: { message_id: 99 } } };
       },
+    },
+    {
+      match: (u) => u.includes("/deleteMessage"),
+      response: { json: { ok: true, result: true } },
     },
     {
       match: (u) => u.includes("/answerCallbackQuery"),
@@ -1177,6 +1189,38 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
   );
   assert.deepEqual(controlPayloads[2], [{ ac_charging_limit: 100 }]);
   assert.equal(gistState.oukitel.ac_chg_limit, 100);
+
+  // Test OUKITEL USB / 12V DC 2-step flow cb:ouk_dc_ask -> cb:ouk_dc_confirm
+  await handleUpdate(
+    cfgOuk,
+    {
+      update_id: 56,
+      callback_query: {
+        id: "oq_dc_ask",
+        data: "cb:ouk_dc_ask",
+        message: { message_id: 55, chat: { id: -100999888777 } },
+      },
+    },
+    oukRouterMock
+  );
+  assert.equal(markups.at(-1).inline_keyboard[0][0].callback_data, "cb:ouk_dc_confirm");
+  assert.match(markups.at(-1).inline_keyboard[0][0].text, /ВКЛЮЧИТЬ USB \/ 12В/);
+
+  await handleUpdate(
+    cfgOuk,
+    {
+      update_id: 57,
+      callback_query: {
+        id: "oq_dc_conf",
+        data: "cb:ouk_dc_confirm",
+        message: { message_id: 55, chat: { id: -100999888777 } },
+      },
+    },
+    oukRouterMock
+  );
+  assert.deepEqual(controlPayloads[3], [{ dc_switch: true }]);
+  assert.equal(gistState.oukitel.dc_enabled, 1);
+  assert.match(toasts.at(-1), /USB \/ 12В Oukitel ВКЛЮЧЕНЫ/);
 
   // String ac_switch ("false"/"0") parses as 0
   const parsedStrOff = parseOukitelTelemetry(
@@ -1357,6 +1401,14 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
       },
     },
     {
+      match: (u) => u.includes("/sendMessage"),
+      response: { json: { ok: true, result: { message_id: 77 } } },
+    },
+    {
+      match: (u) => u.includes("/deleteMessage"),
+      response: { json: { ok: true, result: true } },
+    },
+    {
       match: (u) => u.includes("/answerCallbackQuery"),
       response: { json: { ok: true, result: true } },
     },
@@ -1375,5 +1427,266 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
   );
   assert.equal(dualTitles[0], "🟢 Свет | 100%/58%");
   assert.equal(dualState.last_chat_title, "🟢 Свет | 100%/58%");
+});
+
+test("OUKITEL bypass grid detection + EcoFlow DC-off ban + beacon & webhook service message cleanup", async () => {
+  // EcoFlow module remains strictly free of DC-off commands
+  const ecoflowSrc = fs.readFileSync(path.join(CORE_DIR, "ecoflow.js"), "utf-8");
+  assert.ok(!ecoflowSrc.includes("dcOutCfg"));
+
+  // Bypass mode at 99% SOC (ac_input=0, dc_input=0, total_input_power=38) MUST be grid_status="on"
+  const bypass = parseOukitelTelemetry(
+    {
+      deviceData: {},
+      customizeTslInfo: [
+        { resourceCode: "battery_percentage", dataType: "INT", resourceValce: "99" },
+        { resourceCode: "ac_input", dataType: "INT", resourceValce: "0" },
+        { resourceCode: "dc_input", dataType: "INT", resourceValce: "0" },
+        { resourceCode: "total_input_power", dataType: "INT", resourceValce: "38" },
+        { resourceCode: "total_output_power", dataType: "INT", resourceValce: "38" },
+        { resourceCode: "ac_switch", dataType: "BOOL", resourceValce: "true" },
+        { resourceCode: "dc_switch", dataType: "BOOL", resourceValce: "false" },
+      ],
+    },
+    true,
+    false
+  );
+  assert.equal(bypass.grid_status, "on");
+  assert.equal(bypass.dc_enabled, 0);
+
+  // Solar-only input (ac_input=0, dc_input=38, total_input_power=38) remains grid_status="off"
+  const solar = parseOukitelTelemetry(
+    {
+      deviceData: {},
+      customizeTslInfo: [
+        { resourceCode: "battery_percentage", dataType: "INT", resourceValce: "82" },
+        { resourceCode: "ac_input", dataType: "INT", resourceValce: "0" },
+        { resourceCode: "dc_input", dataType: "INT", resourceValce: "38" },
+        { resourceCode: "total_input_power", dataType: "INT", resourceValce: "38" },
+      ],
+    },
+    true,
+    false
+  );
+  assert.equal(solar.grid_status, "off");
+
+  // Clear Russian dashboard labels
+  const cfgOuk = loadConfig(
+    baseEnv({
+      OUKITEL_EMAIL: "u@e.c",
+      OUKITEL_PASSWORD: "pw",
+      OUKITEL_REGION: "EU",
+      OUKITEL_AUTO_CONTROL: "true",
+    })
+  );
+  const kb = buildDashboardKeyboard(cfgOuk, {
+    oukitel: { ac_enabled: 1, dc_enabled: 0, ac_chg_limit: 100 },
+  });
+  const btnTexts = kb.inline_keyboard.flat().map((b) => b.text);
+  assert.ok(btnTexts.includes("🟢 Розетки Oukitel: ВКЛ (выкл?)"));
+  assert.ok(btnTexts.includes("⭕ USB / 12В Oukitel: ВЫКЛ (вкл?)"));
+  assert.ok(btnTexts.includes("✓ ⚡ Заряд 100%"));
+
+  // 1. Empty actions -> zero beacons
+  const emptyCalls = [];
+  const emptyRes = await runWithServiceCleanup(cfgOuk, cfgOuk.telegramChatId, [], async (u) => {
+    emptyCalls.push(u);
+    return new Response("{}");
+  });
+  assert.equal(emptyRes.ran, false);
+  assert.equal(emptyCalls.length, 0);
+
+  // 2. Normal beacon cleanup (m1=10, 1 action -> m2=12) deletes [10, 11, 12]
+  const beaconSeq1 = [10, 12];
+  const deleted1 = [];
+  const sentBodies1 = [];
+  const mock1 = makeMockFetch([
+    {
+      match: (u) => u.includes("/sendMessage"),
+      response: (_u, _m, body) => {
+        sentBodies1.push(body);
+        return { json: { ok: true, result: { message_id: beaconSeq1.shift() } } };
+      },
+    },
+    {
+      match: (u) => u.includes("/deleteMessage"),
+      response: (_u, _m, body) => {
+        deleted1.push(body.message_id);
+        return { json: { ok: true, result: true } };
+      },
+    },
+  ]);
+  const res1 = await runWithServiceCleanup(
+    cfgOuk,
+    cfgOuk.telegramChatId,
+    [{ type: "setChatTitle", run: async () => true }],
+    mock1
+  );
+  assert.deepEqual(deleted1, [10, 11, 12]);
+  assert.deepEqual(res1.deleted, [10, 11, 12]);
+  assert.equal(sentBodies1[0].text, ".");
+  assert.equal(sentBodies1[0].disable_notification, true);
+
+  // 3. Human sent message between beacons (m1=20, 1 action, m2=23 -> gap 2 > 1 -> delete ONLY 20 & 23; tolerate delete error)
+  const beaconSeq2 = [20, 23];
+  const deleted2 = [];
+  const mock2 = makeMockFetch([
+    {
+      match: (u) => u.includes("/sendMessage"),
+      response: () => ({ json: { ok: true, result: { message_id: beaconSeq2.shift() } } }),
+    },
+    {
+      match: (u) => u.includes("/deleteMessage"),
+      response: (_u, _m, body) => {
+        deleted2.push(body.message_id);
+        if (body.message_id === 23) {
+          return { status: 400, json: { ok: false, error_code: 400, description: "message to delete not found" } };
+        }
+        return { json: { ok: true, result: true } };
+      },
+    },
+  ]);
+  const res2 = await runWithServiceCleanup(
+    cfgOuk,
+    cfgOuk.telegramChatId,
+    [{ type: "setChatTitle", run: async () => true }],
+    mock2
+  );
+  assert.deepEqual(deleted2, [20, 23]);
+  assert.deepEqual(res2.deleted, [20]);
+
+  // 4. Error in action still cleans m1 in finally
+  const deleted3 = [];
+  const mock3 = makeMockFetch([
+    {
+      match: (u) => u.includes("/sendMessage"),
+      response: { json: { ok: true, result: { message_id: 30 } } },
+    },
+    {
+      match: (u) => u.includes("/deleteMessage"),
+      response: (_u, _m, body) => {
+        deleted3.push(body.message_id);
+        return { json: { ok: true, result: true } };
+      },
+    },
+  ]);
+  await assert.rejects(
+    () =>
+      runWithServiceCleanup(
+        cfgOuk,
+        cfgOuk.telegramChatId,
+        [{ type: "setChatTitle", run: async () => { throw new Error("boom"); } }],
+        mock3
+      ),
+    /boom/
+  );
+  assert.deepEqual(deleted3, [30]);
+
+  // 5. Grouped /panel (first pin + setChatTitle uses ONE pair of beacons) & webhook service update auto-deletion
+  let panelState = {
+    pinned_message_id: null,
+    last_chat_title: null,
+    last_title_status: null,
+    last_title_soc: null,
+    dtek_cache: { status: "on", schedule_today: [] },
+    oukitel: { token: null, token_expires_at: null },
+  };
+  let nextMsgId = 100;
+  const futureExp = Math.floor(Date.now() / 1000) + 7200;
+  const panelBeacons = [];
+  const panelDeleted = [];
+  const svcMock = makeMockFetch([
+    {
+      match: (u, m) => u.includes("/gists/") && m === "GET",
+      response: () => ({ json: { files: { "state.json": { content: JSON.stringify(panelState) } } } }),
+    },
+    {
+      match: (u, m) => u.includes("/gists/") && m === "PATCH",
+      response: (_u, _m, body) => {
+        panelState = JSON.parse(body.files["state.json"].content);
+        return { json: { ok: true } };
+      },
+    },
+    {
+      match: (u) => u.includes("/emailPwdLogin"),
+      response: { json: { code: 200, data: { accessToken: { token: "tok", expirationTime: futureExp } } } },
+    },
+    {
+      match: (u) => u.includes("/userDeviceList"),
+      response: { json: { code: 200, data: { list: [{ productKey: "p11uve", deviceKey: "dk1", onlineStatus: 1 }] } } },
+    },
+    {
+      match: (u) => u.includes("/getDeviceBusinessAttributes"),
+      response: {
+        json: {
+          code: 200,
+          data: {
+            deviceData: {},
+            customizeTslInfo: [
+              { resourceCode: "battery_percentage", dataType: "INT", resourceValce: "95" },
+              { resourceCode: "total_input_power", dataType: "INT", resourceValce: "20" },
+            ],
+          },
+        },
+      },
+    },
+    {
+      match: (u) => u.includes("/sendMessage"),
+      response: (_u, _m, body) => {
+        const id = nextMsgId++;
+        if (body.text === ".") {
+          panelBeacons.push(id);
+          // Simulate 2 service messages created between m1 and m2
+          nextMsgId += 2;
+        }
+        return { json: { ok: true, result: { message_id: id } } };
+      },
+    },
+    {
+      match: (u) => u.includes("/pinChatMessage"),
+      response: { json: { ok: true, result: true } },
+    },
+    {
+      match: (u) => u.includes("/setChatTitle"),
+      response: { json: { ok: true, result: true } },
+    },
+    {
+      match: (u) => u.includes("/deleteMessage"),
+      response: (_u, _m, body) => {
+        panelDeleted.push(body.message_id);
+        return { json: { ok: true, result: true } };
+      },
+    },
+  ]);
+
+  await handleUpdate(
+    cfgOuk,
+    { update_id: 90, message: { chat: { id: -100999888777 }, text: "/panel" } },
+    svcMock
+  );
+  // 100=dashboard msg, 101=m1 beacon, (102,103=pin+title service msgs), 104=m2 beacon
+  assert.equal(panelBeacons.length, 2);
+  assert.deepEqual(panelDeleted, [101, 102, 103, 104]);
+
+  // Incoming webhook service message (manual title/photo/pin change by user) is auto-deleted
+  for (const [idx, field] of ["new_chat_title", "new_chat_photo", "delete_chat_photo", "pinned_message"].entries()) {
+    const beforeLen = panelDeleted.length;
+    const msgId = 900 + idx;
+    const svcRes = await handleUpdate(
+      cfgOuk,
+      {
+        update_id: 91 + idx,
+        message: {
+          message_id: msgId,
+          chat: { id: -100999888777 },
+          [field]: field === "delete_chat_photo" ? true : {},
+        },
+      },
+      svcMock
+    );
+    assert.equal(svcRes.handled, "service_message_cleanup");
+    assert.equal(panelDeleted.length, beforeLen + 1);
+    assert.equal(panelDeleted.at(-1), msgId);
+  }
 });
 

@@ -182,6 +182,24 @@ def _is_struct_switch_model(product_key: str | None, product_name: str | None) -
     return False
 
 
+def _parse_switch_flag(
+    metrics: dict[str, Any],
+    sub_data: dict[str, Any],
+    key: str,
+    allow_numeric_fallback: bool = False,
+) -> int | None:
+    raw = metrics.get(key)
+    if raw is None and sub_data:
+        raw = sub_data.get(key)
+        if raw is None and allow_numeric_fallback:
+            raw = sub_data.get(1) if 1 in sub_data else sub_data.get("1")
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return 1 if raw.strip().lower() in ("1", "true") else 0
+    return 1 if bool(raw) else 0
+
+
 def parse_oukitel_telemetry(
     attr_data: dict[str, Any],
     device_online: bool = True,
@@ -192,20 +210,7 @@ def parse_oukitel_telemetry(
 
     is_online = _parse_online_status(device_data, default=device_online)
     if not is_online:
-        return {
-            "grid_status": "offline",
-            "soc": None,
-            "ac_enabled": None,
-            "watts_in": None,
-            "watts_out": None,
-            "ac_in_vol_v": None,
-            "ac_in_freq_hz": None,
-            "remain_minutes": None,
-            "ac_chg_limit": None,
-            "temp_c": None,
-            "api_ok": True,
-            "reused_token": reused_token,
-        }
+        return _offline_result(api_ok=True, reused_token=reused_token)
 
     metrics: dict[str, Any] = {}
     for item in tsl_list:
@@ -252,31 +257,16 @@ def parse_oukitel_telemetry(
         if ac1_out is not None or car1_out is not None:
             total_out = (ac1_out or 0.0) + (car1_out or 0.0)
 
-    ac_enabled: int | None = None
-    if "ac_switch" in metrics and metrics["ac_switch"] is not None:
-        sw_top = metrics["ac_switch"]
-        if isinstance(sw_top, str):
-            ac_enabled = 1 if sw_top.strip().lower() in ("1", "true") else 0
-        else:
-            ac_enabled = 1 if bool(sw_top) else 0
-    elif ac_data:
-        sw = ac_data.get("ac_switch")
-        if sw is None:
-            sw = ac_data.get(1) if 1 in ac_data else ac_data.get("1")
-        if sw is not None:
-            if isinstance(sw, str):
-                ac_enabled = 1 if sw.strip().lower() in ("1", "true") else 0
-            else:
-                ac_enabled = 1 if bool(sw) else 0
+    ac_enabled = _parse_switch_flag(metrics, ac_data, "ac_switch", allow_numeric_fallback=True)
+    dc_enabled = _parse_switch_flag(metrics, dc_data, "dc_switch", allow_numeric_fallback=False)
 
-    # Grid detection: avoid treating solar-only dc_input as 220V mains.
-    if ac_in is not None:
-        has_grid = ac_in > 2.0
-    elif total_in is not None:
-        non_dc_in = total_in - (dc_in or 0.0)
-        has_grid = non_dc_in > 2.0
-    else:
-        has_grid = False
+    # Grid detection: treat AC mains (>2 W) OR non-DC input (>2 W, e.g. bypass at 99% SOC where ac_input=0) as on grid,
+    # while still avoiding false positives from solar-only dc_input.
+    non_dc_in = (total_in - (dc_in or 0.0)) if total_in is not None else None
+    has_grid = bool(
+        (ac_in is not None and ac_in > 2.0)
+        or (non_dc_in is not None and non_dc_in > 2.0)
+    )
 
     # OUKITEL P-series cloud TSL does not normally report wall AC input voltage/frequency
     # (ACvoltage_Switchover is the inverter output setting, NOT grid input voltage).
@@ -303,6 +293,7 @@ def parse_oukitel_telemetry(
         "grid_status": "on" if has_grid else "off",
         "soc": int(round(soc)) if soc is not None else None,
         "ac_enabled": ac_enabled,
+        "dc_enabled": dc_enabled,
         "watts_in": int(round(total_in)) if total_in is not None else None,
         "watts_out": int(round(total_out)) if total_out is not None else None,
         "ac_in_vol_v": round(ac_in_vol_v, 1) if ac_in_vol_v is not None else None,
@@ -320,6 +311,7 @@ def _offline_result(api_ok: bool, reused_token: bool = False, error: str | None 
         "grid_status": "offline",
         "soc": None,
         "ac_enabled": None,
+        "dc_enabled": None,
         "watts_in": None,
         "watts_out": None,
         "ac_in_vol_v": None,
@@ -529,7 +521,12 @@ class OukitelClient:
                 error=redact_text(str(exc), self.cfg),
             )
 
-    def set_ac_enabled(self, enabled: bool, retry_on_auth: bool = True) -> dict[str, Any]:
+    def _send_control(
+        self,
+        build_props_fn: Any,
+        on_success_fn: Any,
+        retry_on_auth: bool = True,
+    ) -> dict[str, Any]:
         if not self.cfg.oukitel_active:
             return {"ok": False, "error": "OUKITEL не подключена"}
         if not self.cfg.oukitel_auto_control:
@@ -549,12 +546,7 @@ class OukitelClient:
             if not pk or not dk:
                 return {"ok": False, "error": "Не найдены ключи устройства OUKITEL"}
 
-            target_bool = bool(enabled)
-            if _is_struct_switch_model(pk, pn):
-                props = [{"ac_data": {"ac_switch": target_bool}}]
-            else:
-                props = [{"ac_switch": target_bool}]
-
+            props = build_props_fn(pk, pn)
             res = self._request_json(
                 "POST",
                 "/v2/binding/enduserapi/batchControlDevice",
@@ -574,11 +566,11 @@ class OukitelClient:
             if code == 5032 and retry_on_auth:
                 self.token = None
                 self.login()
-                return self.set_ac_enabled(enabled, retry_on_auth=False)
+                return self._send_control(build_props_fn, on_success_fn, retry_on_auth=False)
             if code == 200:
                 return {
                     "ok": True,
-                    "ac_enabled": 1 if target_bool else 0,
+                    **on_success_fn(),
                     "token": self.token,
                     "token_expires_at": self.token_expires_at,
                 }
@@ -586,60 +578,36 @@ class OukitelClient:
             return {"ok": False, "error": f"OUKITEL отклонил команду ({code}): {msg}"}
         except Exception as exc:
             return {"ok": False, "error": redact_text(str(exc), self.cfg)}
+
+    def set_ac_enabled(self, enabled: bool, retry_on_auth: bool = True) -> dict[str, Any]:
+        target_bool = bool(enabled)
+        return self._send_control(
+            lambda pk, pn: [{"ac_data": {"ac_switch": target_bool}}]
+            if _is_struct_switch_model(pk, pn)
+            else [{"ac_switch": target_bool}],
+            lambda: {"ac_enabled": 1 if target_bool else 0},
+            retry_on_auth=retry_on_auth,
+        )
+
+    def set_dc_enabled(self, enabled: bool, retry_on_auth: bool = True) -> dict[str, Any]:
+        """Toggle OUKITEL 12V/USB DC ports via dc_switch TSL property."""
+        target_bool = bool(enabled)
+        return self._send_control(
+            lambda pk, pn: [{"dc_data": {"dc_switch": target_bool}}]
+            if _is_struct_switch_model(pk, pn)
+            else [{"dc_switch": target_bool}],
+            lambda: {"dc_enabled": 1 if target_bool else 0},
+            retry_on_auth=retry_on_auth,
+        )
 
     def set_ac_charging_limit(self, limit_pct: int, retry_on_auth: bool = True) -> dict[str, Any]:
         """Set OUKITEL AC charging speed (1..100%) via ac_charging_limit TSL property."""
-        if not self.cfg.oukitel_active:
-            return {"ok": False, "error": "OUKITEL не подключена"}
-        if not self.cfg.oukitel_auto_control:
-            return {"ok": False, "error": "Управление OUKITEL отключено (OUKITEL_AUTO_CONTROL=false)"}
-
         clamped = max(1, min(100, int(limit_pct)))
-        try:
-            devices = self._get_devices()
-            if not devices:
-                return {"ok": False, "error": "Устройства OUKITEL не найдены"}
-            dev = next((d for d in devices if _parse_online_status(d, True)), devices[0])
-            if not _parse_online_status(dev, True):
-                return {"ok": False, "error": "OUKITEL не в сети"}
-
-            pk = str(dev.get("productKey") or "")
-            dk = str(dev.get("deviceKey") or "")
-            if not pk or not dk:
-                return {"ok": False, "error": "Не найдены ключи устройства OUKITEL"}
-
-            props = [{"ac_charging_limit": clamped}]
-            res = self._request_json(
-                "POST",
-                "/v2/binding/enduserapi/batchControlDevice",
-                headers={**self._auth_headers(), "Content-Type": "application/json"},
-                json_body={
-                    "data": json.dumps(props),
-                    "deviceList": [{"deviceKey": dk, "productKey": pk}],
-                    "cacheTime": 60,
-                    "isCache": 1,
-                    "isCover": 1,
-                    "dataFormat": 0,
-                    "type": 2,
-                },
-                timeout=12,
-            )
-            code = res.get("code")
-            if code == 5032 and retry_on_auth:
-                self.token = None
-                self.login()
-                return self.set_ac_charging_limit(clamped, retry_on_auth=False)
-            if code == 200:
-                return {
-                    "ok": True,
-                    "ac_chg_limit": clamped,
-                    "token": self.token,
-                    "token_expires_at": self.token_expires_at,
-                }
-            msg = redact_text(str(res.get("msg") or f"code {code}"), self.cfg)
-            return {"ok": False, "error": f"OUKITEL отклонил команду ({code}): {msg}"}
-        except Exception as exc:
-            return {"ok": False, "error": redact_text(str(exc), self.cfg)}
+        return self._send_control(
+            lambda _pk, _pn: [{"ac_charging_limit": clamped}],
+            lambda: {"ac_chg_limit": clamped},
+            retry_on_auth=retry_on_auth,
+        )
 
 
 def apply_oukitel_actions(

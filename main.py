@@ -29,8 +29,7 @@ from notifier import (
     build_tomorrow_schedule_message,
     build_voltage_alert_message,
     send_telegram_message,
-    update_chat_title,
-    update_pinned_dashboard,
+    sync_dashboard_and_title,
 )
 from state_store import StateStore
 
@@ -272,6 +271,8 @@ def main() -> int:
                 ouk_state["last_soc"] = ouk_data["soc"]
             if ouk_data.get("ac_enabled") is not None:
                 ouk_state["ac_enabled"] = ouk_data["ac_enabled"]
+            if ouk_data.get("dc_enabled") is not None:
+                ouk_state["dc_enabled"] = ouk_data["dc_enabled"]
             if ouk_data.get("ac_chg_limit") is not None:
                 ouk_state["ac_chg_limit"] = ouk_data["ac_chg_limit"]
 
@@ -500,15 +501,17 @@ def main() -> int:
     voltage_anomaly = bool(state["ecoflow"].get("voltage_anomaly"))
     dashboard_html = build_pinned_dashboard(mode, dtek_cache, eco_data, now_kyiv, voltage_anomaly, state=state, ouk=ouk_data)
     reply_markup = build_dashboard_keyboard(cfg, state)
-    new_pinned_id, dash_note = update_pinned_dashboard(
+    _pinned_id, dash_note, title_note = sync_dashboard_and_title(
         cfg,
-        state.get("pinned_message_id"),
+        state,
+        mode,
+        dtek_cache,
+        eco_data,
         dashboard_html,
         reply_markup=reply_markup,
+        voltage_anomaly=voltage_anomaly,
+        ouk=ouk_data,
     )
-    state["pinned_message_id"] = new_pinned_id
-
-    title_note = update_chat_title(cfg, state, mode, dtek_cache, eco_data, voltage_anomaly, ouk=ouk_data)
 
     state["last_mode"] = mode
     store.save(state)

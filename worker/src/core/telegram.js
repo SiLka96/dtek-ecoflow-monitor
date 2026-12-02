@@ -203,6 +203,7 @@ export function formatOukitelLine(ouk, includeVoltage = false) {
   const vol = ouk.ac_in_vol_v;
   const freq = ouk.ac_in_freq_hz;
   const acOn = ouk.ac_enabled;
+  const dcOn = ouk.dc_enabled;
   const chgLim = ouk.ac_chg_limit;
 
   if (gs === "off") {
@@ -227,6 +228,9 @@ export function formatOukitelLine(ouk, includeVoltage = false) {
   }
   if (acOn !== null && acOn !== undefined) {
     parts.push(Number(acOn) === 1 ? "розетки 220В: ВКЛ" : "розетки 220В: ВЫКЛ");
+  }
+  if (dcOn !== null && dcOn !== undefined) {
+    parts.push(Number(dcOn) === 1 ? "USB/12В: ВКЛ" : "USB/12В: ВЫКЛ");
   }
   if (chgLim !== null && chgLim !== undefined) {
     parts.push(`заряд ${Math.round(Number(chgLim))}%`);
@@ -293,6 +297,12 @@ export function formatDtekBlock(dtek, includeSchedule = true) {
   return lines;
 }
 
+function portToggleLabel(title, stateVal) {
+  if (stateVal === 1) return `🟢 ${title}: ВКЛ (выкл?)`;
+  if (stateVal === 0) return `⭕ ${title}: ВЫКЛ (вкл?)`;
+  return `🔌 ${title}: вкл/выкл`;
+}
+
 export function buildDashboardKeyboard(cfg, state = null) {
   const st = state && typeof state === "object" ? state : {};
   const rows = [
@@ -308,16 +318,10 @@ export function buildDashboardKeyboard(cfg, state = null) {
   if (cfg.oukitelActive) {
     const oukSt = st.oukitel && typeof st.oukitel === "object" ? st.oukitel : {};
     const oukAc = oukSt.ac_enabled;
+    const oukDc = oukSt.dc_enabled;
     const oukLim = oukSt.ac_chg_limit;
-    let acLabel;
-    if (oukAc === 1) {
-      acLabel = "🟢 Розетки Oukitel: ВКЛ (выкл?)";
-    } else if (oukAc === 0) {
-      acLabel = "⭕ Розетки Oukitel: ВЫКЛ (вкл?)";
-    } else {
-      acLabel = "🔌 Розетки Oukitel: вкл/выкл";
-    }
-    rows.push([{ text: acLabel, callback_data: "cb:ouk_ac_ask" }]);
+    rows.push([{ text: portToggleLabel("Розетки Oukitel", oukAc), callback_data: "cb:ouk_ac_ask" }]);
+    rows.push([{ text: portToggleLabel("USB / 12В Oukitel", oukDc), callback_data: "cb:ouk_dc_ask" }]);
     rows.push([
       { text: `${oukLim === 25 ? "✓ " : ""}🌙 Заряд 25%`, callback_data: "cb:ouk_chg_25" },
       { text: `${oukLim === 60 ? "✓ " : ""}⚖️ Заряд 60%`, callback_data: "cb:ouk_chg_60" },
@@ -331,15 +335,7 @@ export function buildDashboardKeyboard(cfg, state = null) {
       { text: "⚡ EcoFlow: Быстро 800Вт", callback_data: "cb:ef_turbo" },
       { text: "🌙 EcoFlow: Тихо 250Вт", callback_data: "cb:ef_quiet" },
     ]);
-    let efAcLabel;
-    if (ecoAc === 1) {
-      efAcLabel = "🟢 Розетки EcoFlow: ВКЛ (выкл?)";
-    } else if (ecoAc === 0) {
-      efAcLabel = "⭕ Розетки EcoFlow: ВЫКЛ (вкл?)";
-    } else {
-      efAcLabel = "🔌 Розетки EcoFlow: вкл/выкл";
-    }
-    rows.push([{ text: efAcLabel, callback_data: "cb:ef_ac_ask" }]);
+    rows.push([{ text: portToggleLabel("Розетки EcoFlow", ecoAc), callback_data: "cb:ef_ac_ask" }]);
   }
 
   if (cfg.hasAutoControl) {
@@ -355,17 +351,18 @@ export function buildDashboardKeyboard(cfg, state = null) {
   return { inline_keyboard: rows };
 }
 
-export function buildConfirmAcKeyboard(target, currentAc = null) {
-  let yesText = "✅ Да, переключить 220В";
-  if (currentAc === 1) {
-    yesText = "✅ Да, ВЫКЛЮЧИТЬ розетки";
-  } else if (currentAc === 0) {
-    yesText = "✅ Да, ВКЛЮЧИТЬ розетки";
+export function buildConfirmAcKeyboard(target, currentState = null, port = "ac") {
+  const isDc = port === "dc";
+  let yesText = isDc ? "✅ Да, переключить USB / 12В" : "✅ Да, переключить 220В";
+  if (currentState === 1) {
+    yesText = isDc ? "✅ Да, ВЫКЛЮЧИТЬ USB / 12В" : "✅ Да, ВЫКЛЮЧИТЬ розетки";
+  } else if (currentState === 0) {
+    yesText = isDc ? "✅ Да, ВКЛЮЧИТЬ USB / 12В" : "✅ Да, ВКЛЮЧИТЬ розетки";
   }
   return {
     inline_keyboard: [
       [
-        { text: yesText, callback_data: `cb:${target}_ac_confirm` },
+        { text: yesText, callback_data: `cb:${target}_${port}_confirm` },
         { text: "❌ Отмена", callback_data: "cb:cancel" },
       ],
     ],
@@ -629,6 +626,106 @@ export async function pinChatMessage(cfg, chatId, messageId, fetchFn = fetch) {
     { chat_id: chatId, message_id: Number(messageId), disable_notification: true },
     fetchFn
   );
+}
+
+export async function deleteMessage(cfg, chatId, messageId, fetchFn = fetch) {
+  return callTelegram(
+    cfg,
+    "deleteMessage",
+    { chat_id: chatId, message_id: Number(messageId) },
+    fetchFn
+  );
+}
+
+export async function safeDeleteMessage(cfg, chatId, messageId, fetchFn = fetch) {
+  if (messageId === null || messageId === undefined) return false;
+  try {
+    await deleteMessage(cfg, chatId, messageId, fetchFn);
+    return true;
+  } catch (err) {
+    console.warn(`[tg] deleteMessage(${messageId}) skipped: ${redactText(err?.message || "error", cfg)}`);
+    return false;
+  }
+}
+
+export async function runWithServiceCleanup(cfg, chatId, actions, fetchFn = fetch) {
+  if (!Array.isArray(actions) || actions.length === 0) {
+    return { ran: false, expectedCount: 0, deleted: [] };
+  }
+
+  let m1 = null;
+  let m2 = null;
+  let expectedCount = 0;
+  let hadPhotoSuccess = false;
+  const deleted = [];
+
+  try {
+    try {
+      const b1 = await callTelegram(
+        cfg,
+        "sendMessage",
+        { chat_id: chatId, text: ".", disable_notification: true },
+        fetchFn
+      );
+      if (b1?.message_id !== null && b1?.message_id !== undefined) {
+        m1 = Number(b1.message_id);
+      }
+    } catch (err) {
+      console.warn(`[tg] beacon m1 failed: ${redactText(err?.message || "error", cfg)}`);
+    }
+
+    for (const act of actions) {
+      const ok = await act.run();
+      if (ok) {
+        expectedCount += 1;
+        if (act.type === "setChatPhoto" || act.isPhoto) {
+          hadPhotoSuccess = true;
+        }
+      }
+    }
+
+    if (hadPhotoSuccess) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+
+    if (m1 !== null) {
+      try {
+        const b2 = await callTelegram(
+          cfg,
+          "sendMessage",
+          { chat_id: chatId, text: ".", disable_notification: true },
+          fetchFn
+        );
+        if (b2?.message_id !== null && b2?.message_id !== undefined) {
+          m2 = Number(b2.message_id);
+        }
+      } catch (err) {
+        console.warn(`[tg] beacon m2 failed: ${redactText(err?.message || "error", cfg)}`);
+      }
+    }
+  } finally {
+    const toDelete = [];
+    if (m1 !== null && m2 !== null && m2 > m1) {
+      const gap = m2 - m1 - 1;
+      if (gap <= expectedCount) {
+        for (let id = m1; id <= m2; id += 1) {
+          toDelete.push(id);
+        }
+      } else {
+        toDelete.push(m1, m2);
+      }
+    } else {
+      if (m1 !== null) toDelete.push(m1);
+      if (m2 !== null) toDelete.push(m2);
+    }
+
+    for (const msgId of toDelete) {
+      const ok = await safeDeleteMessage(cfg, chatId, msgId, fetchFn);
+      if (ok) deleted.push(msgId);
+    }
+  }
+
+  return { ran: true, expectedCount, m1, m2, deleted };
 }
 
 export async function setMyCommands(cfg, commands = BOT_COMMANDS, scope = null, fetchFn = fetch) {

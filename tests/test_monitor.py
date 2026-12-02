@@ -17,6 +17,8 @@ from notifier import (
     compute_schedule_diff,
     determine_chat_title,
     is_quiet_hours,
+    run_with_service_cleanup,
+    sync_dashboard_and_title,
     translate_dtek_text,
     update_chat_title,
 )
@@ -387,10 +389,45 @@ class TestMonitor(unittest.TestCase):
         self.assertFalse(ctrl_blocked["ok"])
         self.assertIn("OUKITEL_AUTO_CONTROL=false", ctrl_blocked["error"])
 
-        # Ensure zero DC/USB off commands in oukitel_client.py
-        ouk_src = pathlib.Path(__file__).resolve().parent.parent.joinpath("oukitel_client.py").read_text(encoding="utf-8")
-        self.assertNotIn("dc_switch", ouk_src)
-        self.assertNotIn("usb_switch", ouk_src)
+        # Ensure zero DC/USB off commands in EcoFlow controller (home router runs on EcoFlow DC)
+        eco_ctrl_src = pathlib.Path(__file__).resolve().parent.parent.joinpath("ecoflow_controller.py").read_text(encoding="utf-8")
+        self.assertNotIn("dcOutCfg", eco_ctrl_src)
+        self.assertNotIn("dc_switch", eco_ctrl_src)
+
+        # Bypass mode at 99% SOC (ac_input=0, dc_input=0, total_input_power=38) MUST be grid_status="on"
+        parsed_bypass = parse_oukitel_telemetry(
+            {
+                "deviceData": {},
+                "customizeTslInfo": [
+                    {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "99"},
+                    {"resourceCode": "ac_input", "dataType": "INT", "resourceValce": "0"},
+                    {"resourceCode": "dc_input", "dataType": "INT", "resourceValce": "0"},
+                    {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "38"},
+                    {"resourceCode": "total_output_power", "dataType": "INT", "resourceValce": "38"},
+                    {"resourceCode": "ac_switch", "dataType": "BOOL", "resourceValce": "true"},
+                    {"resourceCode": "dc_switch", "dataType": "BOOL", "resourceValce": "false"},
+                ],
+            },
+            device_online=True,
+        )
+        self.assertEqual(parsed_bypass["grid_status"], "on")
+        self.assertEqual(parsed_bypass["dc_enabled"], 0)
+        self.assertEqual(parsed_bypass["ac_enabled"], 1)
+
+        # Solar-only DC input (ac_input=0, dc_input=38, total_input_power=38) stays grid_status="off"
+        parsed_solar = parse_oukitel_telemetry(
+            {
+                "deviceData": {},
+                "customizeTslInfo": [
+                    {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "80"},
+                    {"resourceCode": "ac_input", "dataType": "INT", "resourceValce": "0"},
+                    {"resourceCode": "dc_input", "dataType": "INT", "resourceValce": "38"},
+                    {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "38"},
+                ],
+            },
+            device_online=True,
+        )
+        self.assertEqual(parsed_solar["grid_status"], "off")
 
         # String ac_switch ("false"/"0") when dataType is ENUM/TEXT must parse as 0 (OFF)
         parsed_str_off = parse_oukitel_telemetry(
@@ -474,6 +511,11 @@ class TestMonitor(unittest.TestCase):
             self.assertEqual(chg_res["ac_chg_limit"], 25)
             self.assertEqual(control_bodies[1]["data"], '[{"ac_charging_limit": 25}]')
 
+            dc_res = client_retry.set_dc_enabled(True)
+            self.assertTrue(dc_res["ok"])
+            self.assertEqual(dc_res["dc_enabled"], 1)
+            self.assertEqual(control_bodies[2]["data"], '[{"dc_switch": true}]')
+
             # OUKITEL auto-charging rule: pre-outage (<90m, SOC<85%) sets 100%, night sets 25%
             now_day = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
             slots_soon = [{"start_dt": datetime(2026, 12, 2, 15, 0, tzinfo=KYIV_TZ)}]
@@ -503,6 +545,140 @@ class TestMonitor(unittest.TestCase):
             note = update_chat_title(cfg_ouk_ctrl, title_state, "HYBRID", dtek, eco_flat, False, ouk=ouk_chg)
         self.assertEqual(note, "updated")
         self.assertEqual(title_state["last_chat_title"], "🟢 Свет | 100%/56%")
+
+        # Dashboard keyboard renders clear Russian AC + USB/12V buttons for OUKITEL
+        kb_ouk = build_dashboard_keyboard(cfg_ouk_ctrl, {"oukitel": {"ac_enabled": 1, "dc_enabled": 0, "ac_chg_limit": 60}})
+        btn_texts = [b["text"] for row in kb_ouk["inline_keyboard"] for b in row]
+        self.assertIn("🟢 Розетки Oukitel: ВКЛ (выкл?)", btn_texts)
+        self.assertIn("⭕ USB / 12В Oukitel: ВЫКЛ (вкл?)", btn_texts)
+        self.assertIn("✓ ⚖️ Заряд 60%", btn_texts)
+
+    def test_service_message_beacon_cleanup_and_grouping(self) -> None:
+        cfg = Config(
+            telegram_bot_token="tok",
+            telegram_chat_id="-100999",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="",
+            ecoflow_secret_key="",
+            ecoflow_sn="",
+        )
+
+        # 1. Empty actions -> zero API calls
+        with patch("notifier.requests.post") as mock_post:
+            res_empty = run_with_service_cleanup(cfg, [])
+        self.assertFalse(res_empty["ran"])
+        mock_post.assert_not_called()
+
+        # 2. Normal cleanup: m1=100, 1 action, m2=102 -> deletes 100, 101, 102
+        deleted_ids: list[int] = []
+        beacon_seq = [100, 102]
+
+        def fake_post_normal(url, json=None, timeout=10):
+            resp = MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            if url.endswith("/sendMessage"):
+                resp.json.return_value = {"ok": True, "result": {"message_id": beacon_seq.pop(0)}}
+            elif url.endswith("/deleteMessage"):
+                deleted_ids.append(int(json["message_id"]))
+                resp.json.return_value = {"ok": True, "result": True}
+            else:
+                resp.json.return_value = {"ok": True}
+            return resp
+
+        with patch("notifier.requests.post", side_effect=fake_post_normal):
+            res_norm = run_with_service_cleanup(cfg, [{"type": "setChatTitle", "run": lambda: True}])
+        self.assertEqual(deleted_ids, [100, 101, 102])
+        self.assertEqual(res_norm["deleted"], [100, 101, 102])
+
+        # 3. Human interference between beacons (m1=200, 1 action, m2=203 -> gap=2 > 1 -> delete ONLY 200 and 203)
+        deleted_human: list[int] = []
+        beacon_human = [200, 203]
+
+        def fake_post_human(url, json=None, timeout=10):
+            resp = MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            if url.endswith("/sendMessage"):
+                resp.json.return_value = {"ok": True, "result": {"message_id": beacon_human.pop(0)}}
+            elif url.endswith("/deleteMessage"):
+                mid = int(json["message_id"])
+                deleted_human.append(mid)
+                if mid == 203:
+                    resp.ok = False
+                    resp.json.return_value = {"ok": False, "description": "message to delete not found"}
+                else:
+                    resp.json.return_value = {"ok": True, "result": True}
+            return resp
+
+        with patch("notifier.requests.post", side_effect=fake_post_human):
+            res_human = run_with_service_cleanup(cfg, [{"type": "setChatTitle", "run": lambda: True}])
+        self.assertEqual(deleted_human, [200, 203])
+        self.assertEqual(res_human["deleted"], [200])
+
+        # 4. Action failure still cleans up m1 in finally
+        deleted_err: list[int] = []
+
+        def fake_post_err(url, json=None, timeout=10):
+            resp = MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            if url.endswith("/sendMessage"):
+                resp.json.return_value = {"ok": True, "result": {"message_id": 300}}
+            elif url.endswith("/deleteMessage"):
+                deleted_err.append(int(json["message_id"]))
+                resp.json.return_value = {"ok": True, "result": True}
+            return resp
+
+        def boom():
+            raise RuntimeError("boom")
+
+        with patch("notifier.requests.post", side_effect=fake_post_err):
+            with self.assertRaises(RuntimeError):
+                run_with_service_cleanup(cfg, [{"type": "setChatTitle", "run": boom}])
+        self.assertEqual(deleted_err, [300])
+
+        # 5. sync_dashboard_and_title groups pinChatMessage + setChatTitle into ONE beacon pair
+        st = _merge_defaults({"pinned_message_id": None, "last_chat_title": None})
+        calls_sync: list[str] = []
+        id_gen = iter([400, 401, 404])  # 400=dashboard msg, 401=beacon1, 404=beacon2
+        deleted_sync: list[int] = []
+
+        def fake_sync_post(url, json=None, timeout=10):
+            ep = url.rsplit("/", 1)[-1]
+            calls_sync.append(ep)
+            resp = MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            if ep == "sendMessage":
+                resp.json.return_value = {"ok": True, "result": {"message_id": next(id_gen)}}
+            elif ep == "deleteMessage":
+                deleted_sync.append(int(json["message_id"]))
+                resp.json.return_value = {"ok": True, "result": True}
+            else:
+                resp.json.return_value = {"ok": True, "result": True}
+            return resp
+
+        with patch("notifier.requests.post", side_effect=fake_sync_post):
+            pid, dnote, tnote = sync_dashboard_and_title(
+                cfg, st, "DTEK_ONLY", {"status": "on"}, None, "<b>dash</b>"
+            )
+        self.assertEqual((pid, dnote, tnote), (400, "pinned_new", "updated"))
+        self.assertEqual(calls_sync.count("sendMessage"), 3)  # 1 dashboard + 2 beacons (not 4!)
+        self.assertEqual(deleted_sync, [401, 402, 403, 404])
+
+        # Next run when title unchanged and pinned_message_id exists: editMessageText only, ZERO beacons
+        calls_sync.clear()
+        with patch("notifier.requests.post", side_effect=fake_sync_post):
+            pid2, dnote2, tnote2 = sync_dashboard_and_title(
+                cfg, st, "DTEK_ONLY", {"status": "on"}, None, "<b>dash2</b>"
+            )
+        self.assertEqual((pid2, dnote2, tnote2), (400, "edited", "unchanged"))
+        self.assertEqual(calls_sync, ["editMessageText"])
 
 
 if __name__ == "__main__":

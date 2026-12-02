@@ -5,7 +5,7 @@ import {
   setEcoFlowAcChargeWatts,
   setEcoFlowAcEnabled,
 } from "./ecoflow.js";
-import { fetchOukitelStatus, setOukitelAcEnabled, setOukitelChargeLimit } from "./oukitel.js";
+import { fetchOukitelStatus, setOukitelAcEnabled, setOukitelChargeLimit, setOukitelDcEnabled } from "./oukitel.js";
 import {
   answerCallbackQuery,
   buildConfirmAcKeyboard,
@@ -18,6 +18,8 @@ import {
   editMessageText,
   isQuietHoursKyiv,
   pinChatMessage,
+  runWithServiceCleanup,
+  safeDeleteMessage,
   sendMessage,
   setChatTitle,
   statusToRu,
@@ -35,7 +37,7 @@ function extractDualTitleSocs(title) {
   return [eco, ouk];
 }
 
-async function syncChatTitle(cfg, state, ecoData, oukData, fetchFn) {
+function prepareChatTitleAction(cfg, state, ecoData, oukData, fetchFn) {
   const voltageAnomaly = Boolean(state?.ecoflow?.voltage_anomaly);
   const { title, statusKey, soc, dynamicSoc } = determineChatTitle(
     cfg,
@@ -44,7 +46,7 @@ async function syncChatTitle(cfg, state, ecoData, oukData, fetchFn) {
     voltageAnomaly,
     oukData
   );
-  if (title === state.last_chat_title) return;
+  if (title === state.last_chat_title) return null;
 
   const statusChanged = statusKey !== state.last_title_status;
   let socShifted =
@@ -72,17 +74,24 @@ async function syncChatTitle(cfg, state, ecoData, oukData, fetchFn) {
   }
 
   if (state.last_chat_title !== null && !statusChanged && !socShifted) {
-    return;
+    return null;
   }
 
-  try {
-    await setChatTitle(cfg, cfg.telegramChatId, title, fetchFn);
-    state.last_chat_title = title;
-    state.last_title_status = statusKey;
-    state.last_title_soc = soc;
-  } catch {
-    // Ignore missing admin rights or 429 rate limits
-  }
+  return {
+    type: "setChatTitle",
+    run: async () => {
+      try {
+        await setChatTitle(cfg, cfg.telegramChatId, title, fetchFn);
+        state.last_chat_title = title;
+        state.last_title_status = statusKey;
+        state.last_title_soc = soc;
+        return true;
+      } catch {
+        // Ignore missing admin rights or 429 rate limits
+        return false;
+      }
+    },
+  };
 }
 
 async function syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn) {
@@ -99,7 +108,10 @@ async function syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn) {
         { replyMarkup },
         fetchFn
       );
-      await syncChatTitle(cfg, state, ecoData, oukData, fetchFn);
+      const titleAction = prepareChatTitleAction(cfg, state, ecoData, oukData, fetchFn);
+      if (titleAction) {
+        await runWithServiceCleanup(cfg, cfg.telegramChatId, [titleAction], fetchFn);
+      }
       return state.pinned_message_id;
     } catch (err) {
       if (err?.errorCode !== 400) {
@@ -116,15 +128,26 @@ async function syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn) {
     { disableNotification: true, replyMarkup },
     fetchFn
   );
+  const serviceActions = [];
   if (sent?.message_id) {
     state.pinned_message_id = sent.message_id;
-    try {
-      await pinChatMessage(cfg, cfg.telegramChatId, sent.message_id, fetchFn);
-    } catch {
-      // Bot might lack pin rights
-    }
+    serviceActions.push({
+      type: "pinChatMessage",
+      run: async () => {
+        try {
+          await pinChatMessage(cfg, cfg.telegramChatId, sent.message_id, fetchFn);
+          return true;
+        } catch {
+          // Bot might lack pin rights
+          return false;
+        }
+      },
+    });
   }
-  await syncChatTitle(cfg, state, ecoData, oukData, fetchFn);
+  const titleAction = prepareChatTitleAction(cfg, state, ecoData, oukData, fetchFn);
+  if (titleAction) serviceActions.push(titleAction);
+
+  await runWithServiceCleanup(cfg, cfg.telegramChatId, serviceActions, fetchFn);
   return state.pinned_message_id;
 }
 
@@ -181,6 +204,9 @@ function applyStationSnapshotToState(state, ecoData, oukData) {
     if (oukData.soc !== null && oukData.soc !== undefined) state.oukitel.last_soc = oukData.soc;
     if (oukData.ac_enabled !== null && oukData.ac_enabled !== undefined) {
       state.oukitel.ac_enabled = oukData.ac_enabled;
+    }
+    if (oukData.dc_enabled !== null && oukData.dc_enabled !== undefined) {
+      state.oukitel.dc_enabled = oukData.dc_enabled;
     }
     if (oukData.ac_chg_limit !== null && oukData.ac_chg_limit !== undefined) {
       state.oukitel.ac_chg_limit = oukData.ac_chg_limit;
@@ -364,6 +390,165 @@ async function handleOukitelChargePreset(cfg, pct, fetchFn) {
   };
 }
 
+async function handleOukitelPortAsk(cfg, cqId, messageId, port, fetchFn) {
+  if (!cfg.oukitelActive) {
+    await answerCallbackQuery(cfg, cqId, "OUKITEL не подключена", false, fetchFn);
+    return;
+  }
+  if (!cfg.oukitelAutoControl) {
+    await answerCallbackQuery(
+      cfg,
+      cqId,
+      "⚠️ Управление OUKITEL отключено (OUKITEL_AUTO_CONTROL=false)",
+      true,
+      fetchFn
+    );
+    return;
+  }
+  const isDc = port === "dc";
+  const field = isDc ? "dc_enabled" : "ac_enabled";
+  if (messageId) {
+    const state = await loadState(cfg, fetchFn).catch(() => null);
+    const curVal = state?.oukitel?.[field] ?? null;
+    await editMessageReplyMarkup(
+      cfg,
+      cfg.telegramChatId,
+      messageId,
+      buildConfirmAcKeyboard("ouk", curVal, port),
+      fetchFn
+    );
+  }
+  const askText = isDc
+    ? "Нажмите «Да», чтобы переключить USB / 12В"
+    : "Нажмите «Да», чтобы переключить розетки 220В";
+  await answerCallbackQuery(cfg, cqId, askText, false, fetchFn);
+}
+
+async function handleOukitelPortConfirm(cfg, cqId, messageId, port, fetchFn) {
+  const isDc = port === "dc";
+  const field = isDc ? "dc_enabled" : "ac_enabled";
+  const labelHuman = isDc ? "USB / 12В" : "220В";
+  const state = await loadState(cfg, fetchFn);
+  const restoreKb = async () => {
+    if (messageId) {
+      await editMessageReplyMarkup(
+        cfg,
+        cfg.telegramChatId,
+        messageId,
+        buildDashboardKeyboard(cfg, state),
+        fetchFn
+      );
+    }
+  };
+
+  if (!cfg.oukitelActive || !cfg.oukitelAutoControl) {
+    await restoreKb();
+    await answerCallbackQuery(
+      cfg,
+      cqId,
+      "⚠️ Управление OUKITEL отключено (OUKITEL_AUTO_CONTROL=false)",
+      true,
+      fetchFn
+    );
+    return;
+  }
+
+  const prevOukToken = state.oukitel?.token || null;
+  const oukData = await fetchOukitelStatus(cfg, state, fetchFn);
+  const persistTokenIfChanged = async () => {
+    const curTok = state.oukitel?.token;
+    if (curTok && curTok !== prevOukToken) {
+      const curExp = state.oukitel?.token_expires_at;
+      await updateState(
+        cfg,
+        (s) => {
+          s.oukitel = s.oukitel || {};
+          s.oukitel.token = curTok;
+          if (curExp) s.oukitel.token_expires_at = curExp;
+        },
+        fetchFn
+      ).catch(() => null);
+    }
+  };
+  if (!oukData.api_ok || oukData.grid_status === "offline") {
+    await persistTokenIfChanged();
+    await restoreKb();
+    await answerCallbackQuery(cfg, cqId, "❌ OUKITEL не в сети или не отвечает", true, fetchFn);
+    return;
+  }
+
+  const currentVal =
+    oukData[field] !== null && oukData[field] !== undefined
+      ? oukData[field]
+      : state.oukitel?.[field];
+  if (currentVal === null || currentVal === undefined) {
+    await persistTokenIfChanged();
+    await restoreKb();
+    await answerCallbackQuery(
+      cfg,
+      cqId,
+      `❌ Не удалось определить текущее состояние ${labelHuman} OUKITEL`,
+      true,
+      fetchFn
+    );
+    return;
+  }
+
+  const targetVal = Number(currentVal) === 1 ? 0 : 1;
+  const res = isDc
+    ? await setOukitelDcEnabled(cfg, state, targetVal === 1, fetchFn)
+    : await setOukitelAcEnabled(cfg, state, targetVal === 1, fetchFn);
+  if (!res.ok) {
+    await persistTokenIfChanged();
+    await restoreKb();
+    await answerCallbackQuery(cfg, cqId, `❌ ${res.error}`, true, fetchFn);
+    return;
+  }
+
+  oukData[field] = targetVal;
+  if (res.token) oukData.token = res.token;
+  if (res.token_expires_at) oukData.token_expires_at = res.token_expires_at;
+
+  const ecoData = cfg.ecoflowActive ? await fetchEcoFlowStatus(cfg, fetchFn) : null;
+  const { state: updated } = await updateState(
+    cfg,
+    (s) => {
+      applyStationSnapshotToState(s, ecoData, oukData);
+      s.oukitel[field] = targetVal;
+    },
+    fetchFn
+  );
+  const beforeMeta = structuredClone(updated);
+  await syncPinnedDashboard(cfg, updated, ecoData, oukData, fetchFn);
+  if (messageId && Number(messageId) !== Number(updated.pinned_message_id)) {
+    await editMessageReplyMarkup(
+      cfg,
+      cfg.telegramChatId,
+      messageId,
+      buildDashboardKeyboard(cfg, updated),
+      fetchFn
+    ).catch(() => null);
+  }
+  if (dashboardMetaChanged(beforeMeta, updated)) {
+    await updateState(
+      cfg,
+      (s) => {
+        applyDashboardMetaToState(s, updated);
+      },
+      fetchFn
+    );
+  }
+
+  const toastMsg = isDc
+    ? targetVal === 1
+      ? "✅ USB / 12В Oukitel ВКЛЮЧЕНЫ"
+      : "⭕ USB / 12В Oukitel ВЫКЛЮЧЕНЫ"
+    : targetVal === 1
+      ? "✅ Розетки Oukitel 220В ВКЛЮЧЕНЫ"
+      : "⭕ Розетки Oukitel 220В ВЫКЛЮЧЕНЫ";
+  await answerCallbackQuery(cfg, cqId, toastMsg, false, fetchFn);
+}
+
 async function handleCallbackQuery(cfg, cq, fetchFn) {
   const cqId = cq.id;
   const data = String(cq.data || "");
@@ -465,153 +650,13 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
     return;
   }
 
-  if (data === "cb:ouk_ac_ask") {
-    if (!cfg.oukitelActive) {
-      await answerCallbackQuery(cfg, cqId, "OUKITEL не подключена", false, fetchFn);
-      return;
-    }
-    if (!cfg.oukitelAutoControl) {
-      await answerCallbackQuery(
-        cfg,
-        cqId,
-        "⚠️ Управление OUKITEL отключено (OUKITEL_AUTO_CONTROL=false)",
-        true,
-        fetchFn
-      );
-      return;
-    }
-    if (messageId) {
-      const state = await loadState(cfg, fetchFn).catch(() => null);
-      const curAc = state?.oukitel?.ac_enabled ?? null;
-      await editMessageReplyMarkup(
-        cfg,
-        cfg.telegramChatId,
-        messageId,
-        buildConfirmAcKeyboard("ouk", curAc),
-        fetchFn
-      );
-    }
-    await answerCallbackQuery(cfg, cqId, "Нажмите «Да», чтобы переключить розетки 220В", false, fetchFn);
+  if (data === "cb:ouk_ac_ask" || data === "cb:ouk_dc_ask") {
+    await handleOukitelPortAsk(cfg, cqId, messageId, data === "cb:ouk_dc_ask" ? "dc" : "ac", fetchFn);
     return;
   }
 
-  if (data === "cb:ouk_ac_confirm") {
-    const state = await loadState(cfg, fetchFn);
-    const restoreKb = async () => {
-      if (messageId) {
-        await editMessageReplyMarkup(
-          cfg,
-          cfg.telegramChatId,
-          messageId,
-          buildDashboardKeyboard(cfg, state),
-          fetchFn
-        );
-      }
-    };
-
-    if (!cfg.oukitelActive || !cfg.oukitelAutoControl) {
-      await restoreKb();
-      await answerCallbackQuery(
-        cfg,
-        cqId,
-        "⚠️ Управление OUKITEL отключено (OUKITEL_AUTO_CONTROL=false)",
-        true,
-        fetchFn
-      );
-      return;
-    }
-
-    const prevOukToken = state.oukitel?.token || null;
-    const oukData = await fetchOukitelStatus(cfg, state, fetchFn);
-    const persistTokenIfChanged = async () => {
-      const curTok = state.oukitel?.token;
-      if (curTok && curTok !== prevOukToken) {
-        const curExp = state.oukitel?.token_expires_at;
-        await updateState(
-          cfg,
-          (s) => {
-            s.oukitel = s.oukitel || {};
-            s.oukitel.token = curTok;
-            if (curExp) s.oukitel.token_expires_at = curExp;
-          },
-          fetchFn
-        ).catch(() => null);
-      }
-    };
-    if (!oukData.api_ok || oukData.grid_status === "offline") {
-      await persistTokenIfChanged();
-      await restoreKb();
-      await answerCallbackQuery(cfg, cqId, "❌ OUKITEL не в сети или не отвечает", true, fetchFn);
-      return;
-    }
-
-    const currentAc =
-      oukData.ac_enabled !== null && oukData.ac_enabled !== undefined
-        ? oukData.ac_enabled
-        : state.oukitel?.ac_enabled;
-    if (currentAc === null || currentAc === undefined) {
-      await persistTokenIfChanged();
-      await restoreKb();
-      await answerCallbackQuery(
-        cfg,
-        cqId,
-        "❌ Не удалось определить текущее состояние 220В OUKITEL",
-        true,
-        fetchFn
-      );
-      return;
-    }
-
-    const targetAc = Number(currentAc) === 1 ? 0 : 1;
-    const res = await setOukitelAcEnabled(cfg, state, targetAc === 1, fetchFn);
-    if (!res.ok) {
-      await persistTokenIfChanged();
-      await restoreKb();
-      await answerCallbackQuery(cfg, cqId, `❌ ${res.error}`, true, fetchFn);
-      return;
-    }
-
-    oukData.ac_enabled = targetAc;
-    if (res.token) oukData.token = res.token;
-    if (res.token_expires_at) oukData.token_expires_at = res.token_expires_at;
-
-    const ecoData = cfg.ecoflowActive ? await fetchEcoFlowStatus(cfg, fetchFn) : null;
-    const { state: updated } = await updateState(
-      cfg,
-      (s) => {
-        applyStationSnapshotToState(s, ecoData, oukData);
-        s.oukitel.ac_enabled = targetAc;
-      },
-      fetchFn
-    );
-    const beforeMeta = structuredClone(updated);
-    await syncPinnedDashboard(cfg, updated, ecoData, oukData, fetchFn);
-    if (messageId && Number(messageId) !== Number(updated.pinned_message_id)) {
-      await editMessageReplyMarkup(
-        cfg,
-        cfg.telegramChatId,
-        messageId,
-        buildDashboardKeyboard(cfg, updated),
-        fetchFn
-      ).catch(() => null);
-    }
-    if (dashboardMetaChanged(beforeMeta, updated)) {
-      await updateState(
-        cfg,
-        (s) => {
-          applyDashboardMetaToState(s, updated);
-        },
-        fetchFn
-      );
-    }
-
-    await answerCallbackQuery(
-      cfg,
-      cqId,
-      targetAc === 1 ? "✅ Розетки Oukitel 220В ВКЛЮЧЕНЫ" : "⭕ Розетки Oukitel 220В ВЫКЛЮЧЕНЫ",
-      false,
-      fetchFn
-    );
+  if (data === "cb:ouk_ac_confirm" || data === "cb:ouk_dc_confirm") {
+    await handleOukitelPortConfirm(cfg, cqId, messageId, data === "cb:ouk_dc_confirm" ? "dc" : "ac", fetchFn);
     return;
   }
 
@@ -890,9 +935,22 @@ export async function handleUpdate(cfg, update, fetchFn = fetch) {
     return { ok: true, handled: "callback_query" };
   }
 
-  if (update.message && typeof update.message.text === "string" && update.message.text.trim().startsWith("/")) {
-    await handleSlashCommand(cfg, update.message, fetchFn);
-    return { ok: true, handled: "command" };
+  if (update.message) {
+    const msg = update.message;
+    if (
+      (msg.new_chat_title !== undefined ||
+        msg.new_chat_photo !== undefined ||
+        msg.delete_chat_photo !== undefined ||
+        msg.pinned_message !== undefined) &&
+      msg.message_id
+    ) {
+      await safeDeleteMessage(cfg, cfg.telegramChatId, msg.message_id, fetchFn);
+      return { ok: true, handled: "service_message_cleanup" };
+    }
+    if (typeof msg.text === "string" && msg.text.trim().startsWith("/")) {
+      await handleSlashCommand(cfg, msg, fetchFn);
+      return { ok: true, handled: "command" };
+    }
   }
 
   return { ok: true, ignored: true, reason: "unhandled_update_type" };

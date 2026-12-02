@@ -1,3 +1,4 @@
+import time
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -166,6 +167,7 @@ def format_oukitel_line(ouk: dict[str, Any] | None, include_voltage: bool = Fals
     vol = ouk.get("ac_in_vol_v")
     freq = ouk.get("ac_in_freq_hz")
     ac_on = ouk.get("ac_enabled")
+    dc_on = ouk.get("dc_enabled")
     chg_lim = ouk.get("ac_chg_limit")
 
     parts = [f"🔋 <b>OUKITEL:</b> {soc_str}"]
@@ -191,6 +193,8 @@ def format_oukitel_line(ouk: dict[str, Any] | None, include_voltage: bool = Fals
             parts.append(f"до цели ~{format_duration_minutes(rem)}")
     if ac_on is not None:
         parts.append("розетки 220В: ВКЛ" if int(ac_on) == 1 else "розетки 220В: ВЫКЛ")
+    if dc_on is not None:
+        parts.append("USB/12В: ВКЛ" if int(dc_on) == 1 else "USB/12В: ВЫКЛ")
     if chg_lim is not None:
         parts.append(f"заряд {int(chg_lim)}%")
     return " · ".join(parts)
@@ -263,6 +267,14 @@ def format_dtek_block(dtek: dict[str, Any] | None, include_schedule: bool = True
     return lines
 
 
+def _port_toggle_label(title: str, state_val: Any) -> str:
+    if state_val == 1:
+        return f"🟢 {title}: ВКЛ (выкл?)"
+    if state_val == 0:
+        return f"⭕ {title}: ВЫКЛ (вкл?)"
+    return f"🔌 {title}: вкл/выкл"
+
+
 def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -> dict[str, Any]:
     st = state if isinstance(state, dict) else {}
     rows: list[list[dict[str, str]]] = [
@@ -274,14 +286,10 @@ def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -
     if cfg.oukitel_active:
         ouk_st = st.get("oukitel") if isinstance(st.get("oukitel"), dict) else {}
         ouk_ac = ouk_st.get("ac_enabled")
+        ouk_dc = ouk_st.get("dc_enabled")
         ouk_lim = ouk_st.get("ac_chg_limit")
-        if ouk_ac == 1:
-            ac_label = "🟢 Розетки Oukitel: ВКЛ (выкл?)"
-        elif ouk_ac == 0:
-            ac_label = "⭕ Розетки Oukitel: ВЫКЛ (вкл?)"
-        else:
-            ac_label = "🔌 Розетки Oukitel: вкл/выкл"
-        rows.append([{"text": ac_label, "callback_data": "cb:ouk_ac_ask"}])
+        rows.append([{"text": _port_toggle_label("Розетки Oukitel", ouk_ac), "callback_data": "cb:ouk_ac_ask"}])
+        rows.append([{"text": _port_toggle_label("USB / 12В Oukitel", ouk_dc), "callback_data": "cb:ouk_dc_ask"}])
         rows.append([
             {"text": ("✓ " if ouk_lim == 25 else "") + "🌙 Заряд 25%", "callback_data": "cb:ouk_chg_25"},
             {"text": ("✓ " if ouk_lim == 60 else "") + "⚖️ Заряд 60%", "callback_data": "cb:ouk_chg_60"},
@@ -294,13 +302,7 @@ def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -
             {"text": "⚡ EcoFlow: Быстро 800Вт", "callback_data": "cb:ef_turbo"},
             {"text": "🌙 EcoFlow: Тихо 250Вт", "callback_data": "cb:ef_quiet"},
         ])
-        if eco_ac == 1:
-            ef_ac_label = "🟢 Розетки EcoFlow: ВКЛ (выкл?)"
-        elif eco_ac == 0:
-            ef_ac_label = "⭕ Розетки EcoFlow: ВЫКЛ (вкл?)"
-        else:
-            ef_ac_label = "🔌 Розетки EcoFlow: вкл/выкл"
-        rows.append([{"text": ef_ac_label, "callback_data": "cb:ef_ac_ask"}])
+        rows.append([{"text": _port_toggle_label("Розетки EcoFlow", eco_ac), "callback_data": "cb:ef_ac_ask"}])
     if cfg.has_auto_control:
         paused = bool(st.get("auto_control_paused"))
         rows.append([
@@ -667,15 +669,107 @@ def send_telegram_message(
         raise RuntimeError(f"Failed to send Telegram message: {redact_text(str(exc), cfg)}")
 
 
-def update_pinned_dashboard(
+def _safe_delete_telegram_message(cfg: Config, message_id: int | None) -> bool:
+    if message_id is None or not cfg.telegram_bot_token or not cfg.telegram_chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{cfg.telegram_bot_token}/deleteMessage"
+    try:
+        resp = requests.post(
+            url,
+            json={"chat_id": cfg.telegram_chat_id, "message_id": int(message_id)},
+            timeout=10,
+        )
+        data = resp.json() if getattr(resp, "content", None) else {}
+        if not getattr(resp, "ok", True) or (isinstance(data, dict) and data.get("ok") is False):
+            desc = redact_text(str((data or {}).get("description") or f"HTTP {resp.status_code}"), cfg)
+            print(f"WARN: deleteMessage({message_id}) skipped: {desc}")
+            return False
+        return True
+    except Exception as exc:
+        print(f"WARN: deleteMessage({message_id}) error: {redact_text(str(exc), cfg)}")
+        return False
+
+
+def _send_silent_beacon(cfg: Config) -> int | None:
+    if not cfg.telegram_bot_token or not cfg.telegram_chat_id:
+        return None
+    url = f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage"
+    try:
+        resp = requests.post(
+            url,
+            json={"chat_id": cfg.telegram_chat_id, "text": ".", "disable_notification": True},
+            timeout=10,
+        )
+        data = resp.json() if getattr(resp, "content", None) else {}
+        if isinstance(data, dict) and data.get("ok"):
+            mid = (data.get("result") or {}).get("message_id")
+            return int(mid) if mid is not None else None
+    except Exception as exc:
+        print(f"WARN: beacon sendMessage error: {redact_text(str(exc), cfg)}")
+    return None
+
+
+def run_with_service_cleanup(cfg: Config, actions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Wrap profile/pin API actions with silent '.' beacons to delete Telegram service notices."""
+    if not actions:
+        return {"ran": False, "expected_count": 0, "deleted": []}
+
+    m1: int | None = None
+    m2: int | None = None
+    expected_count = 0
+    had_photo_success = False
+    deleted: list[int] = []
+
+    try:
+        m1 = _send_silent_beacon(cfg)
+        for act in actions:
+            ok = bool(act["run"]())
+            if ok:
+                expected_count += 1
+                if act.get("type") == "setChatPhoto" or act.get("is_photo"):
+                    had_photo_success = True
+
+        if had_photo_success:
+            time.sleep(0.4)
+
+        if m1 is not None:
+            m2 = _send_silent_beacon(cfg)
+    finally:
+        to_delete: list[int] = []
+        if m1 is not None and m2 is not None and m2 > m1:
+            gap = m2 - m1 - 1
+            if gap <= expected_count:
+                to_delete = list(range(m1, m2 + 1))
+            else:
+                to_delete = [m1, m2]
+        else:
+            if m1 is not None:
+                to_delete.append(m1)
+            if m2 is not None:
+                to_delete.append(m2)
+
+        for mid in to_delete:
+            if _safe_delete_telegram_message(cfg, mid):
+                deleted.append(mid)
+
+    return {
+        "ran": True,
+        "expected_count": expected_count,
+        "m1": m1,
+        "m2": m2,
+        "deleted": deleted,
+    }
+
+
+def _try_edit_or_send_dashboard(
     cfg: Config,
     pinned_message_id: int | None,
     dashboard_html: str,
     reply_markup: dict[str, Any] | None = None,
-) -> tuple[int | None, str]:
+) -> tuple[int | None, str, dict[str, Any] | None]:
     """
-    Edit existing pinned dashboard or create & pin a new silent message.
-    Returns (pinned_message_id, status_note).
+    Edit existing pinned dashboard in-place, or send a new message and return a pin action
+    (note becomes final status once pin action runs).
     """
     base = f"https://api.telegram.org/bot{cfg.telegram_bot_token}"
     if pinned_message_id is not None:
@@ -696,13 +790,13 @@ def update_pinned_dashboard(
             )
             data = resp.json() if resp.content else {}
             if data.get("ok"):
-                return int(pinned_message_id), "edited"
+                return int(pinned_message_id), "edited", None
             desc = str(data.get("description") or "").lower()
             if "message is not modified" in desc:
-                return int(pinned_message_id), "unchanged"
+                return int(pinned_message_id), "unchanged", None
             # If deleted/invalid, fall through to creating a new pinned message
         except Exception:
-            return int(pinned_message_id), "edit_error"
+            return int(pinned_message_id), "edit_error", None
 
     try:
         new_id = send_telegram_message(
@@ -712,25 +806,52 @@ def update_pinned_dashboard(
             reply_markup=reply_markup,
         )
         if new_id is not None:
-            try:
-                pin_resp = requests.post(
-                    f"{base}/pinChatMessage",
-                    json={
-                        "chat_id": cfg.telegram_chat_id,
-                        "message_id": int(new_id),
-                        "disable_notification": True,
-                    },
-                    timeout=15,
-                )
-                pin_data = pin_resp.json() if pin_resp.content else {}
-                if pin_data.get("ok"):
-                    return int(new_id), "pinned_new"
-                return int(new_id), "created_no_pin_rights"
-            except Exception:
-                return int(new_id), "created_pin_failed"
+            result_box = {"note": "created_pin_failed"}
+
+            def _do_pin() -> bool:
+                try:
+                    pin_resp = requests.post(
+                        f"{base}/pinChatMessage",
+                        json={
+                            "chat_id": cfg.telegram_chat_id,
+                            "message_id": int(new_id),
+                            "disable_notification": True,
+                        },
+                        timeout=15,
+                    )
+                    pin_data = pin_resp.json() if pin_resp.content else {}
+                    if pin_data.get("ok"):
+                        result_box["note"] = "pinned_new"
+                        return True
+                    result_box["note"] = "created_no_pin_rights"
+                    return False
+                except Exception:
+                    result_box["note"] = "created_pin_failed"
+                    return False
+
+            return int(new_id), "pending_pin", {"type": "pinChatMessage", "run": _do_pin, "result_box": result_box}
     except Exception:
         pass
-    return pinned_message_id, "dashboard_failed"
+    return pinned_message_id, "dashboard_failed", None
+
+
+def update_pinned_dashboard(
+    cfg: Config,
+    pinned_message_id: int | None,
+    dashboard_html: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> tuple[int | None, str]:
+    """
+    Edit existing pinned dashboard or create & pin a new silent message (cleaning service notices).
+    Returns (pinned_message_id, status_note).
+    """
+    new_id, note, pin_act = _try_edit_or_send_dashboard(
+        cfg, pinned_message_id, dashboard_html, reply_markup=reply_markup
+    )
+    if pin_act is not None:
+        run_with_service_cleanup(cfg, [pin_act])
+        note = pin_act["result_box"]["note"]
+    return new_id, note
 
 
 def _extract_dual_title_socs(title: str | None) -> tuple[int | None, int | None] | None:
@@ -753,7 +874,7 @@ def _extract_dual_title_socs(title: str | None) -> tuple[int | None, int | None]
     return (out[0], out[1])
 
 
-def update_chat_title(
+def _prepare_chat_title_action(
     cfg: Config,
     state: dict[str, Any],
     mode: str,
@@ -761,18 +882,14 @@ def update_chat_title(
     eco: dict[str, Any] | None,
     voltage_anomaly: bool = False,
     ouk: dict[str, Any] | None = None,
-) -> str:
-    """
-    Safely update Telegram group title when status changes or SOC shifts >= 5%.
-    Returns anonymized status note.
-    """
+) -> tuple[str, dict[str, Any] | None]:
     new_title, status_key, soc, dynamic_soc = determine_chat_title(mode, dtek, eco, voltage_anomaly, ouk=ouk)
     last_title = state.get("last_chat_title")
     last_status = state.get("last_title_status")
     last_soc = state.get("last_title_soc")
 
     if new_title == last_title:
-        return "unchanged"
+        return "unchanged", None
 
     status_changed = status_key != last_status
     soc_shifted = (
@@ -790,26 +907,87 @@ def update_chat_title(
                     break
 
     if last_title is not None and not status_changed and not soc_shifted:
-        return "throttled"
+        return "throttled", None
 
+    result_box = {"note": "title_error"}
     url = f"https://api.telegram.org/bot{cfg.telegram_bot_token}/setChatTitle"
-    try:
-        resp = requests.post(
-            url,
-            json={"chat_id": cfg.telegram_chat_id, "title": new_title},
-            timeout=15,
-        )
-        data = resp.json() if resp.content else {}
-        if data.get("ok"):
-            state["last_chat_title"] = new_title
-            state["last_title_status"] = status_key
-            state["last_title_soc"] = soc
-            return "updated"
-        code = data.get("error_code")
-        if code in (400, 403):
-            return "no_rights"
-        if code == 429:
-            return "rate_limited"
-        return f"err_{code}"
-    except Exception:
-        return "title_error"
+
+    def _do_title() -> bool:
+        try:
+            resp = requests.post(
+                url,
+                json={"chat_id": cfg.telegram_chat_id, "title": new_title},
+                timeout=15,
+            )
+            data = resp.json() if resp.content else {}
+            if data.get("ok"):
+                state["last_chat_title"] = new_title
+                state["last_title_status"] = status_key
+                state["last_title_soc"] = soc
+                result_box["note"] = "updated"
+                return True
+            code = data.get("error_code")
+            if code in (400, 403):
+                result_box["note"] = "no_rights"
+            elif code == 429:
+                result_box["note"] = "rate_limited"
+            else:
+                result_box["note"] = f"err_{code}"
+            return False
+        except Exception:
+            result_box["note"] = "title_error"
+            return False
+
+    return "pending_title", {"type": "setChatTitle", "run": _do_title, "result_box": result_box}
+
+
+def update_chat_title(
+    cfg: Config,
+    state: dict[str, Any],
+    mode: str,
+    dtek: dict[str, Any] | None,
+    eco: dict[str, Any] | None,
+    voltage_anomaly: bool = False,
+    ouk: dict[str, Any] | None = None,
+) -> str:
+    """
+    Safely update Telegram group title when status changes or SOC shifts >= 5% (cleaning service notices).
+    Returns anonymized status note.
+    """
+    note, act = _prepare_chat_title_action(cfg, state, mode, dtek, eco, voltage_anomaly, ouk=ouk)
+    if act is not None:
+        run_with_service_cleanup(cfg, [act])
+        return act["result_box"]["note"]
+    return note
+
+
+def sync_dashboard_and_title(
+    cfg: Config,
+    state: dict[str, Any],
+    mode: str,
+    dtek: dict[str, Any] | None,
+    eco: dict[str, Any] | None,
+    dashboard_html: str,
+    reply_markup: dict[str, Any] | None = None,
+    voltage_anomaly: bool = False,
+    ouk: dict[str, Any] | None = None,
+) -> tuple[int | None, str, str]:
+    """Group pinChatMessage and setChatTitle (when needed) inside one beacon cleanup wrapper."""
+    new_pinned_id, dash_note, pin_act = _try_edit_or_send_dashboard(
+        cfg,
+        state.get("pinned_message_id"),
+        dashboard_html,
+        reply_markup=reply_markup,
+    )
+    title_note, title_act = _prepare_chat_title_action(
+        cfg, state, mode, dtek, eco, voltage_anomaly, ouk=ouk
+    )
+    actions = [a for a in (pin_act, title_act) if a is not None]
+    if actions:
+        run_with_service_cleanup(cfg, actions)
+        if pin_act is not None:
+            dash_note = pin_act["result_box"]["note"]
+        if title_act is not None:
+            title_note = title_act["result_box"]["note"]
+    state["pinned_message_id"] = new_pinned_id
+    return new_pinned_id, dash_note, title_note

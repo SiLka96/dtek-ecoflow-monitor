@@ -1,8 +1,6 @@
 import { redactText } from "./config.js";
 
-// HARD SAFETY INVARIANT:
-// This module ONLY reads telemetry and (optionally) controls the 220V AC inverter (ac_switch).
-// It MUST NEVER contain any command or parameter capable of disabling DC/12V/USB outputs.
+// Pure Web API OUKITEL (Acceleronix / IoT) client: telemetry, 220V AC control, USB/12V DC control, and charge speed limit.
 
 const USER_DOMAIN = "E.SP.4294967410";
 const USER_DOMAIN_SECRET = "3aRNUwWahjyANa7WfBK2wCCkxCexB6nXxKJwXxfePvzf";
@@ -210,6 +208,7 @@ function emptyOfflineOuk(apiOk, reusedToken = false, error = null) {
     grid_status: "offline",
     soc: null,
     ac_enabled: null,
+    dc_enabled: null,
     watts_in: null,
     watts_out: null,
     ac_in_vol_v: null,
@@ -222,6 +221,21 @@ function emptyOfflineOuk(apiOk, reusedToken = false, error = null) {
   };
   if (error) out.error = error;
   return out;
+}
+
+function parseSwitchFlag(metrics, subData, key, allowNumericFallback = false) {
+  let raw = metrics[key];
+  if ((raw === undefined || raw === null) && subData && typeof subData === "object") {
+    raw = subData[key];
+    if ((raw === undefined || raw === null) && allowNumericFallback) {
+      raw = subData[1] ?? subData["1"];
+    }
+  }
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "string") {
+    return ["1", "true"].includes(raw.trim().toLowerCase()) ? 1 : 0;
+  }
+  return raw ? 1 : 0;
 }
 
 export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken = false) {
@@ -280,30 +294,14 @@ export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken
     }
   }
 
-  let acEnabled = null;
-  if (metrics.ac_switch !== undefined && metrics.ac_switch !== null) {
-    const swTop = metrics.ac_switch;
-    acEnabled =
-      typeof swTop === "string"
-        ? ["1", "true"].includes(swTop.trim().toLowerCase())
-          ? 1
-          : 0
-        : swTop
-          ? 1
-          : 0;
-  } else {
-    const sw = acData.ac_switch ?? acData[1] ?? acData["1"];
-    if (sw !== undefined && sw !== null) {
-      acEnabled = typeof sw === "string" ? (["1", "true"].includes(sw.trim().toLowerCase()) ? 1 : 0) : sw ? 1 : 0;
-    }
-  }
+  const acEnabled = parseSwitchFlag(metrics, acData, "ac_switch", true);
+  const dcEnabled = parseSwitchFlag(metrics, dcData, "dc_switch", false);
 
-  let hasGrid = false;
-  if (acIn !== null) {
-    hasGrid = acIn > 2;
-  } else if (totalIn !== null) {
-    hasGrid = totalIn - (dcIn ?? 0) > 2;
-  }
+  const nonDcIn = totalIn !== null ? totalIn - (dcIn ?? 0) : null;
+  const hasGrid = Boolean(
+    (acIn !== null && acIn > 2) ||
+    (nonDcIn !== null && nonDcIn > 2)
+  );
 
   const acInVolV = toFloat(metrics.ac_input_voltage ?? metrics.ac_in_vol);
   const acInFreqHz = toFloat(metrics.ac_input_frequency ?? metrics.ac_in_freq);
@@ -326,6 +324,7 @@ export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken
     grid_status: hasGrid ? "on" : "off",
     soc: soc !== null ? Math.round(soc) : null,
     ac_enabled: acEnabled,
+    dc_enabled: dcEnabled,
     watts_in: totalIn !== null ? Math.round(totalIn) : null,
     watts_out: totalOut !== null ? Math.round(totalOut) : null,
     ac_in_vol_v: acInVolV !== null ? Math.round(acInVolV * 10) / 10 : null,
@@ -596,6 +595,18 @@ export async function setOukitelAcEnabled(cfg, state, enabled, fetchFn = fetch, 
     state,
     (pk, pn) => (isStructSwitchModel(pk, pn) ? [{ ac_data: { ac_switch: targetBool } }] : [{ ac_switch: targetBool }]),
     () => ({ ac_enabled: targetBool ? 1 : 0 }),
+    fetchFn,
+    retryOnAuth
+  );
+}
+
+export async function setOukitelDcEnabled(cfg, state, enabled, fetchFn = fetch, retryOnAuth = true) {
+  const targetBool = Boolean(enabled);
+  return sendOukitelControl(
+    cfg,
+    state,
+    (pk, pn) => (isStructSwitchModel(pk, pn) ? [{ dc_data: { dc_switch: targetBool } }] : [{ dc_switch: targetBool }]),
+    () => ({ dc_enabled: targetBool ? 1 : 0 }),
     fetchFn,
     retryOnAuth
   );
