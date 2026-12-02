@@ -165,10 +165,12 @@ def format_oukitel_line(ouk: dict[str, Any] | None, include_voltage: bool = Fals
     rem = ouk.get("remain_minutes")
     vol = ouk.get("ac_in_vol_v")
     freq = ouk.get("ac_in_freq_hz")
+    ac_on = ouk.get("ac_enabled")
+    chg_lim = ouk.get("ac_chg_limit")
 
     parts = [f"🔋 <b>OUKITEL:</b> {soc_str}"]
     if gs == "off":
-        parts.append("АКБ")
+        parts.append("от батареи")
         if w_out is not None:
             parts.append(f"нагрузка {w_out} Вт")
         if rem is not None:
@@ -180,13 +182,17 @@ def format_oukitel_line(ouk: dict[str, Any] | None, include_voltage: bool = Fals
                 v_str += f" ({freq:.1f} Гц)"
             parts.append(v_str)
         else:
-            parts.append("сеть")
+            parts.append("от сети")
         if w_in is not None and w_in > 5:
             parts.append(f"вход {w_in} Вт")
         if w_out is not None:
             parts.append(f"нагрузка {w_out} Вт")
         if rem is not None and (w_in or 0) > 5:
             parts.append(f"до цели ~{format_duration_minutes(rem)}")
+    if ac_on is not None:
+        parts.append("розетки 220В: ВКЛ" if int(ac_on) == 1 else "розетки 220В: ВЫКЛ")
+    if chg_lim is not None:
+        parts.append(f"заряд {int(chg_lim)}%")
     return " · ".join(parts)
 
 
@@ -258,29 +264,48 @@ def format_dtek_block(dtek: dict[str, Any] | None, include_schedule: bool = True
 
 
 def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -> dict[str, Any]:
+    st = state if isinstance(state, dict) else {}
     rows: list[list[dict[str, str]]] = [
         [
-            {"text": "🔄 Обновить станции", "callback_data": "cb:refresh_stations"},
-            {"text": "📅 Обновить ДТЭК", "callback_data": "cb:refresh_dtek"},
+            {"text": "🔄 Обновить заряд" if cfg.mode == "HYBRID" else "🔄 Обновить статус", "callback_data": "cb:refresh_stations"},
+            {"text": "📅 Свежий график ДТЭК", "callback_data": "cb:refresh_dtek"},
         ]
     ]
     if cfg.oukitel_active:
+        ouk_st = st.get("oukitel") if isinstance(st.get("oukitel"), dict) else {}
+        ouk_ac = ouk_st.get("ac_enabled")
+        ouk_lim = ouk_st.get("ac_chg_limit")
+        if ouk_ac == 1:
+            ac_label = "🟢 Розетки Oukitel: ВКЛ (выкл?)"
+        elif ouk_ac == 0:
+            ac_label = "⭕ Розетки Oukitel: ВЫКЛ (вкл?)"
+        else:
+            ac_label = "🔌 Розетки Oukitel: вкл/выкл"
+        rows.append([{"text": ac_label, "callback_data": "cb:ouk_ac_ask"}])
         rows.append([
-            {"text": "🔌 OUK 220В: ВКЛ/ВЫКЛ", "callback_data": "cb:ouk_ac_ask"},
+            {"text": ("✓ " if ouk_lim == 25 else "") + "🌙 Заряд 25%", "callback_data": "cb:ouk_chg_25"},
+            {"text": ("✓ " if ouk_lim == 60 else "") + "⚖️ Заряд 60%", "callback_data": "cb:ouk_chg_60"},
+            {"text": ("✓ " if ouk_lim == 100 else "") + "⚡ Заряд 100%", "callback_data": "cb:ouk_chg_100"},
         ])
     if cfg.ecoflow_active:
+        eco_st = st.get("ecoflow") if isinstance(st.get("ecoflow"), dict) else {}
+        eco_ac = (eco_st.get("auto_ctrl") or {}).get("ac_enabled")
         rows.append([
-            {"text": "⚡ EF Турбо 800Вт", "callback_data": "cb:ef_turbo"},
-            {"text": "🌙 EF Тихий 250Вт", "callback_data": "cb:ef_quiet"},
+            {"text": "⚡ EcoFlow: Быстро 800Вт", "callback_data": "cb:ef_turbo"},
+            {"text": "🌙 EcoFlow: Тихо 250Вт", "callback_data": "cb:ef_quiet"},
         ])
-        rows.append([
-            {"text": "🔌 EF 220В: ВКЛ/ВЫКЛ", "callback_data": "cb:ef_ac_ask"},
-        ])
+        if eco_ac == 1:
+            ef_ac_label = "🟢 Розетки EcoFlow: ВКЛ (выкл?)"
+        elif eco_ac == 0:
+            ef_ac_label = "⭕ Розетки EcoFlow: ВЫКЛ (вкл?)"
+        else:
+            ef_ac_label = "🔌 Розетки EcoFlow: вкл/выкл"
+        rows.append([{"text": ef_ac_label, "callback_data": "cb:ef_ac_ask"}])
     if cfg.has_auto_control:
-        paused = bool((state or {}).get("auto_control_paused"))
+        paused = bool(st.get("auto_control_paused"))
         rows.append([
             {
-                "text": "⏸ Авто: ПАУЗА" if paused else "🤖 Авто: ВКЛ",
+                "text": "⏸ Авто-режим: НА ПАУЗЕ" if paused else "🤖 Авто-режим: ВКЛ",
                 "callback_data": "cb:toggle_auto",
             }
         ])
@@ -292,7 +317,7 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
         return []
     lines: list[str] = []
     if state.get("auto_control_paused"):
-        lines.append("⏸ <b>Авто на паузе</b>")
+        lines.append("⏸ <b>Авто-режим на паузе</b>")
     override = state.get("manual_override")
     if isinstance(override, dict) and override.get("expires_at") is not None:
         try:
@@ -300,8 +325,9 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
             if exp_ts > now_kyiv.timestamp():
                 until_str = datetime.fromtimestamp(exp_ts, KYIV_TZ).strftime("%H:%M")
                 watts = override.get("watts")
-                suffix = f" ({watts} Вт)" if watts else ""
-                lines.append(f"🖐 <b>Ручной режим до {until_str}</b>{suffix}")
+                pct = override.get("pct")
+                suffix = f" ({watts} Вт)" if watts else (f" ({pct}%)" if pct else "")
+                lines.append(f"🖐 <b>Ручная зарядка до {until_str}</b>{suffix}")
         except (TypeError, ValueError):
             pass
     return lines

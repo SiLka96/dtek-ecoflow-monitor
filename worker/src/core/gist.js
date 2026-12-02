@@ -47,6 +47,7 @@ export function defaultState() {
       warned_low_23: false,
       last_soc: null,
       ac_enabled: null,
+      ac_chg_limit: null,
     },
   };
 }

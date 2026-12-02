@@ -511,7 +511,7 @@ export async function fetchOukitelStatus(cfg, state = null, fetchFn = fetch) {
   }
 }
 
-export async function setOukitelAcEnabled(cfg, state, enabled, fetchFn = fetch, retryOnAuth = true) {
+async function sendOukitelControl(cfg, state, buildPropsFn, onSuccessFn, fetchFn = fetch, retryOnAuth = true) {
   if (!cfg.oukitelActive) {
     return { ok: false, error: "OUKITEL не подключена" };
   }
@@ -520,7 +520,6 @@ export async function setOukitelAcEnabled(cfg, state, enabled, fetchFn = fetch, 
   }
   const region = normalizeOukitelRegion(cfg.oukitelRegion);
   const baseUrl = REGION_SERVERS[region];
-
   const workState = state && typeof state === "object" ? state : { oukitel: {} };
 
   try {
@@ -541,11 +540,7 @@ export async function setOukitelAcEnabled(cfg, state, enabled, fetchFn = fetch, 
       return { ok: false, error: "Не найдены ключи устройства OUKITEL" };
     }
 
-    const targetBool = Boolean(enabled);
-    const props = isStructSwitchModel(pk, pn)
-      ? [{ ac_data: { ac_switch: targetBool } }]
-      : [{ ac_switch: targetBool }];
-
+    const props = buildPropsFn(pk, pn);
     const resp = await fetchFn(`${baseUrl}/v2/binding/enduserapi/batchControlDevice`, {
       method: "POST",
       headers: {
@@ -570,13 +565,13 @@ export async function setOukitelAcEnabled(cfg, state, enabled, fetchFn = fetch, 
       workState.oukitel = workState.oukitel || {};
       workState.oukitel.token = fresh.token;
       workState.oukitel.token_expires_at = fresh.token_expires_at;
-      return setOukitelAcEnabled(cfg, workState, enabled, fetchFn, false);
+      return sendOukitelControl(cfg, workState, buildPropsFn, onSuccessFn, fetchFn, false);
     }
 
     if (res?.code === 200) {
       return {
         ok: true,
-        ac_enabled: targetBool ? 1 : 0,
+        ...onSuccessFn(),
         token: session.token,
         token_expires_at: session.token_expires_at,
       };
@@ -592,4 +587,28 @@ export async function setOukitelAcEnabled(cfg, state, enabled, fetchFn = fetch, 
       error: redactText(err?.message || "API error", cfg),
     };
   }
+}
+
+export async function setOukitelAcEnabled(cfg, state, enabled, fetchFn = fetch, retryOnAuth = true) {
+  const targetBool = Boolean(enabled);
+  return sendOukitelControl(
+    cfg,
+    state,
+    (pk, pn) => (isStructSwitchModel(pk, pn) ? [{ ac_data: { ac_switch: targetBool } }] : [{ ac_switch: targetBool }]),
+    () => ({ ac_enabled: targetBool ? 1 : 0 }),
+    fetchFn,
+    retryOnAuth
+  );
+}
+
+export async function setOukitelChargeLimit(cfg, state, limitPct, fetchFn = fetch, retryOnAuth = true) {
+  const clamped = Math.max(1, Math.min(100, Math.round(Number(limitPct))));
+  return sendOukitelControl(
+    cfg,
+    state,
+    () => [{ ac_charging_limit: clamped }],
+    () => ({ ac_chg_limit: clamped }),
+    fetchFn,
+    retryOnAuth
+  );
 }

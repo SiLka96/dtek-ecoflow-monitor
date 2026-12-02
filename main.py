@@ -12,7 +12,7 @@ from dtek_parser import fetch_dtek_status
 from dtek_tg_monitor import check_dtek_telegram_channel
 from ecoflow_client import EcoFlowClient
 from ecoflow_controller import apply_ecoflow_actions
-from oukitel_client import OukitelClient
+from oukitel_client import OukitelClient, apply_oukitel_actions
 from notifier import (
     build_dashboard_keyboard,
     build_dtek_change_message,
@@ -272,6 +272,8 @@ def main() -> int:
                 ouk_state["last_soc"] = ouk_data["soc"]
             if ouk_data.get("ac_enabled") is not None:
                 ouk_state["ac_enabled"] = ouk_data["ac_enabled"]
+            if ouk_data.get("ac_chg_limit") is not None:
+                ouk_state["ac_chg_limit"] = ouk_data["ac_chg_limit"]
 
             # Low SOC alerts while running on battery
             if curr_ouk_grid == "off" and ouk_data.get("soc") is not None:
@@ -459,11 +461,13 @@ def main() -> int:
     if need_dtek:
         state = store.refresh_worker_flags(state)
 
-    # 5. EcoFlow Auto-Control (guarded by ECOFLOW_AUTO_CONTROL=false by default)
+    # 5. Station Auto-Control (guarded by ECOFLOW_AUTO_CONTROL / OUKITEL_AUTO_CONTROL)
     ctrl_notes: list[str] = []
+    slots_with_dt = _collect_slots_with_dt(dtek_cache, now_kyiv) if (
+        (cfg.ecoflow_active and eco_data is not None) or (cfg.oukitel_active and ouk_data is not None)
+    ) else []
     if cfg.ecoflow_active and eco_data is not None:
-        slots_with_dt = _collect_slots_with_dt(dtek_cache, now_kyiv)
-        ctrl_notes = apply_ecoflow_actions(
+        ctrl_notes.extend(apply_ecoflow_actions(
             cfg,
             eco_data,
             slots_with_dt,
@@ -471,9 +475,19 @@ def main() -> int:
             state["ecoflow"]["auto_ctrl"],
             state=state,
             now_ts=now_ts,
-        )
-        if ctrl_notes and not args.force_report:
-            _notify("\n".join(ctrl_notes))
+        ))
+    if cfg.oukitel_active and ouk_data is not None:
+        ctrl_notes.extend(apply_oukitel_actions(
+            cfg,
+            ouk_data,
+            slots_with_dt,
+            now_kyiv,
+            state.setdefault("oukitel", {}),
+            state=state,
+            now_ts=now_ts,
+        ))
+    if ctrl_notes and not args.force_report:
+        _notify("\n".join(ctrl_notes))
 
     # 6. Manual --force-report
     if args.force_report:

@@ -586,3 +586,120 @@ class OukitelClient:
             return {"ok": False, "error": f"OUKITEL отклонил команду ({code}): {msg}"}
         except Exception as exc:
             return {"ok": False, "error": redact_text(str(exc), self.cfg)}
+
+    def set_ac_charging_limit(self, limit_pct: int, retry_on_auth: bool = True) -> dict[str, Any]:
+        """Set OUKITEL AC charging speed (1..100%) via ac_charging_limit TSL property."""
+        if not self.cfg.oukitel_active:
+            return {"ok": False, "error": "OUKITEL не подключена"}
+        if not self.cfg.oukitel_auto_control:
+            return {"ok": False, "error": "Управление OUKITEL отключено (OUKITEL_AUTO_CONTROL=false)"}
+
+        clamped = max(1, min(100, int(limit_pct)))
+        try:
+            devices = self._get_devices()
+            if not devices:
+                return {"ok": False, "error": "Устройства OUKITEL не найдены"}
+            dev = next((d for d in devices if _parse_online_status(d, True)), devices[0])
+            if not _parse_online_status(dev, True):
+                return {"ok": False, "error": "OUKITEL не в сети"}
+
+            pk = str(dev.get("productKey") or "")
+            dk = str(dev.get("deviceKey") or "")
+            if not pk or not dk:
+                return {"ok": False, "error": "Не найдены ключи устройства OUKITEL"}
+
+            props = [{"ac_charging_limit": clamped}]
+            res = self._request_json(
+                "POST",
+                "/v2/binding/enduserapi/batchControlDevice",
+                headers={**self._auth_headers(), "Content-Type": "application/json"},
+                json_body={
+                    "data": json.dumps(props),
+                    "deviceList": [{"deviceKey": dk, "productKey": pk}],
+                    "cacheTime": 60,
+                    "isCache": 1,
+                    "isCover": 1,
+                    "dataFormat": 0,
+                    "type": 2,
+                },
+                timeout=12,
+            )
+            code = res.get("code")
+            if code == 5032 and retry_on_auth:
+                self.token = None
+                self.login()
+                return self.set_ac_charging_limit(clamped, retry_on_auth=False)
+            if code == 200:
+                return {
+                    "ok": True,
+                    "ac_chg_limit": clamped,
+                    "token": self.token,
+                    "token_expires_at": self.token_expires_at,
+                }
+            msg = redact_text(str(res.get("msg") or f"code {code}"), self.cfg)
+            return {"ok": False, "error": f"OUKITEL отклонил команду ({code}): {msg}"}
+        except Exception as exc:
+            return {"ok": False, "error": redact_text(str(exc), self.cfg)}
+
+
+def apply_oukitel_actions(
+    cfg: Config,
+    ouk: dict[str, Any],
+    slots_with_dt: list[dict[str, Any]],
+    now_kyiv: Any,
+    ouk_state: dict[str, Any],
+    state: dict[str, Any] | None = None,
+    now_ts: float | None = None,
+) -> list[str]:
+    """Apply OUKITEL auto-charging rules respecting pause and manual_override."""
+    if not cfg.oukitel_active or not cfg.oukitel_auto_control:
+        return []
+    if not ouk or not ouk.get("api_ok") or ouk.get("grid_status") != "on":
+        return []
+    if isinstance(state, dict):
+        if state.get("auto_control_paused"):
+            return []
+        override = state.get("manual_override")
+        if isinstance(override, dict) and override.get("expires_at") is not None:
+            try:
+                cur_ts = time.time() if now_ts is None else float(now_ts)
+                if float(override["expires_at"]) > cur_ts:
+                    return []
+            except (TypeError, ValueError):
+                pass
+
+    soc = ouk.get("soc")
+    if soc is None:
+        return []
+
+    upcoming_min: list[float] = []
+    for item in slots_with_dt or []:
+        sdt = item.get("start_dt")
+        if sdt:
+            delta = (sdt - now_kyiv).total_seconds() / 60.0
+            if delta > 0:
+                upcoming_min.append(delta)
+    next_min = min(upcoming_min) if upcoming_min else None
+    is_night = 0 <= now_kyiv.hour < 9
+
+    if next_min is not None and next_min <= 90.0 and int(soc) < 85:
+        target_pct = 100
+        reason = "быстрая перед отключением"
+    elif is_night:
+        target_pct = 25
+        reason = "тихая ночная"
+    else:
+        target_pct = 60
+        reason = "обычный режим"
+
+    current_lim = ouk.get("ac_chg_limit")
+    if current_lim is None:
+        current_lim = ouk_state.get("ac_chg_limit")
+    if current_lim == target_pct:
+        return []
+
+    res = OukitelClient(cfg, state).set_ac_charging_limit(target_pct)
+    if res.get("ok"):
+        ouk_state["ac_chg_limit"] = target_pct
+        return [f"⚙️ Oukitel: скорость зарядки {target_pct}% ({reason})"]
+    return []

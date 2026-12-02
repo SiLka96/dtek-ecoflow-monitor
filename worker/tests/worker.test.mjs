@@ -220,18 +220,22 @@ test("Dynamic inline keyboard reflects active stations and pause state", () => {
       OUKITEL_REGION: "eu",
     })
   );
-  const kbActive = buildDashboardKeyboard(cfgAll, { auto_control_paused: false });
-  assert.equal(kbActive.inline_keyboard.length, 5);
+  const kbActive = buildDashboardKeyboard(cfgAll, { auto_control_paused: false, oukitel: { ac_enabled: 1, ac_chg_limit: 25 } });
+  assert.equal(kbActive.inline_keyboard.length, 6);
   assert.equal(kbActive.inline_keyboard[1][0].callback_data, "cb:ouk_ac_ask");
-  assert.equal(kbActive.inline_keyboard[2][0].callback_data, "cb:ef_turbo");
-  assert.equal(kbActive.inline_keyboard[3][0].callback_data, "cb:ef_ac_ask");
-  assert.equal(kbActive.inline_keyboard[4][0].text, "🤖 Авто: ВКЛ");
+  assert.match(kbActive.inline_keyboard[1][0].text, /ВКЛ/);
+  assert.equal(kbActive.inline_keyboard[2][0].callback_data, "cb:ouk_chg_25");
+  assert.match(kbActive.inline_keyboard[2][0].text, /^✓/);
+  assert.equal(kbActive.inline_keyboard[3][0].callback_data, "cb:ef_turbo");
+  assert.equal(kbActive.inline_keyboard[4][0].callback_data, "cb:ef_ac_ask");
+  assert.equal(kbActive.inline_keyboard[5][0].text, "🤖 Авто-режим: ВКЛ");
 
   const kbPaused = buildDashboardKeyboard(cfgAll, { auto_control_paused: true });
-  assert.equal(kbPaused.inline_keyboard[4][0].text, "⏸ Авто: ПАУЗА");
+  assert.equal(kbPaused.inline_keyboard[5][0].text, "⏸ Авто-режим: НА ПАУЗЕ");
 
-  const confirmKb = buildConfirmAcKeyboard("ef");
+  const confirmKb = buildConfirmAcKeyboard("ef", 1);
   assert.equal(confirmKb.inline_keyboard[0][0].callback_data, "cb:ef_ac_confirm");
+  assert.match(confirmKb.inline_keyboard[0][0].text, /ВЫКЛЮЧИТЬ/);
   assert.equal(confirmKb.inline_keyboard[0][1].callback_data, "cb:cancel");
 });
 
@@ -552,8 +556,8 @@ test("Pinned dashboard displays pause and manual override banners", () => {
     },
     now
   );
-  assert.match(html, /Авто на паузе/);
-  assert.match(html, /Ручной режим до 16:00/);
+  assert.match(html, /Авто-режим на паузе/);
+  assert.match(html, /Ручная зарядка до 16:00/);
 
   const sched = buildScheduleMessage({
     queue: "Черга 1.1",
@@ -1143,7 +1147,36 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
   assert.equal(controlPayloads.length, 1);
   assert.deepEqual(controlPayloads[0], [{ ac_switch: false }]);
   assert.equal(gistState.oukitel.ac_enabled, 0);
-  assert.match(toasts.at(-1), /OUKITEL 220В: ВЫКЛ/);
+  assert.match(toasts.at(-1), /Розетки Oukitel 220В ВЫКЛЮЧЕНЫ/);
+
+  // Test OUKITEL charging speed button cb:ouk_chg_25 and /turbo fallback
+  await handleUpdate(
+    cfgOuk,
+    {
+      update_id: 54,
+      callback_query: {
+        id: "oq_chg",
+        data: "cb:ouk_chg_25",
+        message: { message_id: 55, chat: { id: -100999888777 } },
+      },
+    },
+    oukRouterMock
+  );
+  assert.deepEqual(controlPayloads[1], [{ ac_charging_limit: 25 }]);
+  assert.equal(gistState.oukitel.ac_chg_limit, 25);
+  assert.equal(gistState.manual_override.pct, 25);
+  assert.match(toasts.at(-1), /25%/);
+
+  await handleUpdate(
+    cfgOuk,
+    {
+      update_id: 55,
+      message: { chat: { id: -100999888777 }, text: "/turbo" },
+    },
+    oukRouterMock
+  );
+  assert.deepEqual(controlPayloads[2], [{ ac_charging_limit: 100 }]);
+  assert.equal(gistState.oukitel.ac_chg_limit, 100);
 
   // String ac_switch ("false"/"0") parses as 0
   const parsedStrOff = parseOukitelTelemetry(

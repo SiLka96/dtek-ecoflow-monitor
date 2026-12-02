@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 from oukitel_client import (
     OukitelClient,
     aes_128_cbc_encrypt,
+    apply_oukitel_actions,
     calculate_login_signature,
     encrypt_oukitel_password,
     has_valid_oukitel_token,
@@ -178,7 +179,7 @@ class TestMonitor(unittest.TestCase):
         )
         kb_eco = build_dashboard_keyboard(cfg_eco, {"auto_control_paused": True})
         self.assertEqual(len(kb_eco["inline_keyboard"]), 4)
-        self.assertEqual(kb_eco["inline_keyboard"][3][0]["text"], "⏸ Авто: ПАУЗА")
+        self.assertEqual(kb_eco["inline_keyboard"][3][0]["text"], "⏸ Авто-режим: НА ПАУЗЕ")
 
         # Dashboard shows pause + manual override banner
         now = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
@@ -193,8 +194,8 @@ class TestMonitor(unittest.TestCase):
                 "manual_override": {"mode": "turbo", "watts": 800, "expires_at": exp_ts},
             },
         )
-        self.assertIn("Авто на паузе", dash)
-        self.assertIn("Ручной режим до 15:00", dash)
+        self.assertIn("Авто-режим на паузе", dash)
+        self.assertIn("Ручная зарядка до 15:00", dash)
 
         # Auto-control pause & manual_override guards
         eco = {
@@ -467,6 +468,27 @@ class TestMonitor(unittest.TestCase):
             self.assertTrue(ac_res["ok"])
             self.assertEqual(ac_res["ac_enabled"], 0)
             self.assertEqual(control_bodies[0]["data"], '[{"ac_switch": false}]')
+
+            chg_res = client_retry.set_ac_charging_limit(25)
+            self.assertTrue(chg_res["ok"])
+            self.assertEqual(chg_res["ac_chg_limit"], 25)
+            self.assertEqual(control_bodies[1]["data"], '[{"ac_charging_limit": 25}]')
+
+            # OUKITEL auto-charging rule: pre-outage (<90m, SOC<85%) sets 100%, night sets 25%
+            now_day = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
+            slots_soon = [{"start_dt": datetime(2026, 12, 2, 15, 0, tzinfo=KYIV_TZ)}]
+            ouk_state_auto = {}
+            notes = apply_oukitel_actions(
+                cfg_ouk_ctrl,
+                {"api_ok": True, "grid_status": "on", "soc": 60, "ac_chg_limit": 25},
+                slots_soon,
+                now_day,
+                ouk_state_auto,
+                state={"auto_control_paused": False},
+                now_ts=now_day.timestamp(),
+            )
+            self.assertEqual(ouk_state_auto["ac_chg_limit"], 100)
+            self.assertTrue(any("100%" in n for n in notes))
 
         # Dual-station chat title updates when OUKITEL SOC shifts >= 5% even if EcoFlow SOC is flat
         title_state = {

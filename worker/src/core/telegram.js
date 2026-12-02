@@ -4,8 +4,8 @@ export const BOT_COMMANDS = [
   { command: "status", description: "Живой статус станций и ДТЭК" },
   { command: "schedule", description: "График ДТЭК на сегодня и завтра" },
   { command: "panel", description: "Обновить закреплённое табло" },
-  { command: "turbo", description: "EcoFlow: зарядка Турбо 800 Вт" },
-  { command: "quiet", description: "EcoFlow: тихая зарядка 250 Вт" },
+  { command: "turbo", description: "Быстрая зарядка станции" },
+  { command: "quiet", description: "Тихая зарядка станции" },
 ];
 
 function getKyivParts(date = new Date()) {
@@ -202,9 +202,11 @@ export function formatOukitelLine(ouk, includeVoltage = false) {
   const rem = ouk.remain_minutes;
   const vol = ouk.ac_in_vol_v;
   const freq = ouk.ac_in_freq_hz;
+  const acOn = ouk.ac_enabled;
+  const chgLim = ouk.ac_chg_limit;
 
   if (gs === "off") {
-    parts.push("АКБ");
+    parts.push("от батареи");
     if (wOut !== null && wOut !== undefined) parts.push(`нагрузка ${wOut} Вт`);
     if (rem !== null && rem !== undefined) parts.push(`хватит ~${formatDurationMinutes(rem)}`);
   } else {
@@ -215,13 +217,19 @@ export function formatOukitelLine(ouk, includeVoltage = false) {
       }
       parts.push(vStr);
     } else {
-      parts.push("сеть");
+      parts.push("от сети");
     }
     if (wIn !== null && wIn !== undefined && wIn > 5) parts.push(`вход ${wIn} Вт`);
     if (wOut !== null && wOut !== undefined) parts.push(`нагрузка ${wOut} Вт`);
     if (rem !== null && rem !== undefined && (wIn ?? 0) > 5) {
       parts.push(`до цели ~${formatDurationMinutes(rem)}`);
     }
+  }
+  if (acOn !== null && acOn !== undefined) {
+    parts.push(Number(acOn) === 1 ? "розетки 220В: ВКЛ" : "розетки 220В: ВЫКЛ");
+  }
+  if (chgLim !== null && chgLim !== undefined) {
+    parts.push(`заряд ${Math.round(Number(chgLim))}%`);
   }
   return parts.join(" · ");
 }
@@ -286,30 +294,59 @@ export function formatDtekBlock(dtek, includeSchedule = true) {
 }
 
 export function buildDashboardKeyboard(cfg, state = null) {
+  const st = state && typeof state === "object" ? state : {};
   const rows = [
     [
-      { text: "🔄 Обновить станции", callback_data: "cb:refresh_stations" },
-      { text: "📅 Обновить ДТЭК", callback_data: "cb:refresh_dtek" },
+      {
+        text: cfg.mode === "HYBRID" ? "🔄 Обновить заряд" : "🔄 Обновить статус",
+        callback_data: "cb:refresh_stations",
+      },
+      { text: "📅 Свежий график ДТЭК", callback_data: "cb:refresh_dtek" },
     ],
   ];
 
   if (cfg.oukitelActive) {
-    rows.push([{ text: "🔌 OUK 220В: ВКЛ/ВЫКЛ", callback_data: "cb:ouk_ac_ask" }]);
+    const oukSt = st.oukitel && typeof st.oukitel === "object" ? st.oukitel : {};
+    const oukAc = oukSt.ac_enabled;
+    const oukLim = oukSt.ac_chg_limit;
+    let acLabel;
+    if (oukAc === 1) {
+      acLabel = "🟢 Розетки Oukitel: ВКЛ (выкл?)";
+    } else if (oukAc === 0) {
+      acLabel = "⭕ Розетки Oukitel: ВЫКЛ (вкл?)";
+    } else {
+      acLabel = "🔌 Розетки Oukitel: вкл/выкл";
+    }
+    rows.push([{ text: acLabel, callback_data: "cb:ouk_ac_ask" }]);
+    rows.push([
+      { text: `${oukLim === 25 ? "✓ " : ""}🌙 Заряд 25%`, callback_data: "cb:ouk_chg_25" },
+      { text: `${oukLim === 60 ? "✓ " : ""}⚖️ Заряд 60%`, callback_data: "cb:ouk_chg_60" },
+      { text: `${oukLim === 100 ? "✓ " : ""}⚡ Заряд 100%`, callback_data: "cb:ouk_chg_100" },
+    ]);
   }
 
   if (cfg.ecoflowActive) {
+    const ecoAc = st.ecoflow?.auto_ctrl?.ac_enabled;
     rows.push([
-      { text: "⚡ EF Турбо 800Вт", callback_data: "cb:ef_turbo" },
-      { text: "🌙 EF Тихий 250Вт", callback_data: "cb:ef_quiet" },
+      { text: "⚡ EcoFlow: Быстро 800Вт", callback_data: "cb:ef_turbo" },
+      { text: "🌙 EcoFlow: Тихо 250Вт", callback_data: "cb:ef_quiet" },
     ]);
-    rows.push([{ text: "🔌 EF 220В: ВКЛ/ВЫКЛ", callback_data: "cb:ef_ac_ask" }]);
+    let efAcLabel;
+    if (ecoAc === 1) {
+      efAcLabel = "🟢 Розетки EcoFlow: ВКЛ (выкл?)";
+    } else if (ecoAc === 0) {
+      efAcLabel = "⭕ Розетки EcoFlow: ВЫКЛ (вкл?)";
+    } else {
+      efAcLabel = "🔌 Розетки EcoFlow: вкл/выкл";
+    }
+    rows.push([{ text: efAcLabel, callback_data: "cb:ef_ac_ask" }]);
   }
 
   if (cfg.hasAutoControl) {
-    const paused = Boolean(state?.auto_control_paused);
+    const paused = Boolean(st.auto_control_paused);
     rows.push([
       {
-        text: paused ? "⏸ Авто: ПАУЗА" : "🤖 Авто: ВКЛ",
+        text: paused ? "⏸ Авто-режим: НА ПАУЗЕ" : "🤖 Авто-режим: ВКЛ",
         callback_data: "cb:toggle_auto",
       },
     ]);
@@ -318,11 +355,17 @@ export function buildDashboardKeyboard(cfg, state = null) {
   return { inline_keyboard: rows };
 }
 
-export function buildConfirmAcKeyboard(target) {
+export function buildConfirmAcKeyboard(target, currentAc = null) {
+  let yesText = "✅ Да, переключить 220В";
+  if (currentAc === 1) {
+    yesText = "✅ Да, ВЫКЛЮЧИТЬ розетки";
+  } else if (currentAc === 0) {
+    yesText = "✅ Да, ВКЛЮЧИТЬ розетки";
+  }
   return {
     inline_keyboard: [
       [
-        { text: "✅ Да, переключить 220В", callback_data: `cb:${target}_ac_confirm` },
+        { text: yesText, callback_data: `cb:${target}_ac_confirm` },
         { text: "❌ Отмена", callback_data: "cb:cancel" },
       ],
     ],
@@ -333,15 +376,15 @@ function formatControlStatusLines(state, nowSec) {
   if (!state || typeof state !== "object") return [];
   const lines = [];
   if (state.auto_control_paused) {
-    lines.push("⏸ <b>Авто на паузе</b>");
+    lines.push("⏸ <b>Авто-режим на паузе</b>");
   }
   const ov = state.manual_override;
   if (ov && typeof ov === "object" && ov.expires_at !== null && ov.expires_at !== undefined) {
     const exp = Number(ov.expires_at);
     if (Number.isFinite(exp) && exp > nowSec) {
       const until = formatKyivHHMM(exp);
-      const suffix = ov.watts ? ` (${ov.watts} Вт)` : "";
-      lines.push(`🖐 <b>Ручной режим до ${until}</b>${suffix}`);
+      const suffix = ov.watts ? ` (${ov.watts} Вт)` : ov.pct ? ` (${ov.pct}%)` : "";
+      lines.push(`🖐 <b>Ручная зарядка до ${until}</b>${suffix}`);
     }
   }
   return lines;

@@ -5,7 +5,7 @@ import {
   setEcoFlowAcChargeWatts,
   setEcoFlowAcEnabled,
 } from "./ecoflow.js";
-import { fetchOukitelStatus, setOukitelAcEnabled } from "./oukitel.js";
+import { fetchOukitelStatus, setOukitelAcEnabled, setOukitelChargeLimit } from "./oukitel.js";
 import {
   answerCallbackQuery,
   buildConfirmAcKeyboard,
@@ -182,6 +182,9 @@ function applyStationSnapshotToState(state, ecoData, oukData) {
     if (oukData.ac_enabled !== null && oukData.ac_enabled !== undefined) {
       state.oukitel.ac_enabled = oukData.ac_enabled;
     }
+    if (oukData.ac_chg_limit !== null && oukData.ac_chg_limit !== undefined) {
+      state.oukitel.ac_chg_limit = oukData.ac_chg_limit;
+    }
     if (oukData.api_ok && oukData.grid_status !== "offline") {
       state.oukitel.offline_streak = 0;
       state.oukitel.offline_notified = false;
@@ -288,6 +291,76 @@ async function handleChargePreset(cfg, modeName, fetchFn) {
   return {
     ok: true,
     message: `${icon} EcoFlow: зарядка ${watts} Вт (ручной режим на 2 ч)`,
+  };
+}
+
+async function handleOukitelChargePreset(cfg, pct, fetchFn) {
+  if (!cfg.oukitelActive) {
+    return { ok: false, notConnected: true, message: "ℹ️ OUKITEL не подключена." };
+  }
+  if (!cfg.oukitelAutoControl) {
+    return {
+      ok: false,
+      message: "⚠️ Управление OUKITEL отключено (OUKITEL_AUTO_CONTROL=false).",
+    };
+  }
+  const preState = await loadState(cfg, fetchFn);
+  const cmdRes = await setOukitelChargeLimit(cfg, preState, pct, fetchFn);
+  if (!cmdRes.ok) {
+    if (cmdRes.token && cmdRes.token !== preState.oukitel?.token) {
+      await updateState(
+        cfg,
+        (s) => {
+          s.oukitel = s.oukitel || {};
+          s.oukitel.token = cmdRes.token;
+          if (cmdRes.token_expires_at) s.oukitel.token_expires_at = cmdRes.token_expires_at;
+        },
+        fetchFn
+      ).catch(() => null);
+    }
+    return { ok: false, message: `❌ Oukitel отклонил команду: ${cmdRes.error}` };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const oukData = await fetchOukitelStatus(cfg, preState, fetchFn);
+  if (oukData.api_ok) {
+    oukData.ac_chg_limit = cmdRes.ac_chg_limit;
+  }
+  const ecoData = cfg.ecoflowActive ? await fetchEcoFlowStatus(cfg, fetchFn) : null;
+  const { state } = await updateState(
+    cfg,
+    (s) => {
+      applyStationSnapshotToState(s, ecoData, oukData);
+      s.oukitel = s.oukitel || {};
+      s.oukitel.ac_chg_limit = cmdRes.ac_chg_limit;
+      if (cmdRes.token) s.oukitel.token = cmdRes.token;
+      if (cmdRes.token_expires_at) s.oukitel.token_expires_at = cmdRes.token_expires_at;
+      s.manual_override = {
+        mode: `ouk_${cmdRes.ac_chg_limit}`,
+        pct: cmdRes.ac_chg_limit,
+        set_at: nowSec,
+        expires_at: nowSec + MANUAL_OVERRIDE_TTL_SEC,
+      };
+    },
+    fetchFn
+  );
+
+  const beforeMeta = structuredClone(state);
+  await syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn);
+  if (dashboardMetaChanged(beforeMeta, state)) {
+    await updateState(
+      cfg,
+      (s) => {
+        applyDashboardMetaToState(s, state);
+      },
+      fetchFn
+    );
+  }
+
+  const icon = cmdRes.ac_chg_limit >= 80 ? "⚡" : cmdRes.ac_chg_limit <= 35 ? "🌙" : "⚖️";
+  return {
+    ok: true,
+    message: `${icon} Oukitel: скорость зарядки ${cmdRes.ac_chg_limit}% (на 2 ч)`,
   };
 }
 
@@ -408,15 +481,17 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
       return;
     }
     if (messageId) {
+      const state = await loadState(cfg, fetchFn).catch(() => null);
+      const curAc = state?.oukitel?.ac_enabled ?? null;
       await editMessageReplyMarkup(
         cfg,
         cfg.telegramChatId,
         messageId,
-        buildConfirmAcKeyboard("ouk"),
+        buildConfirmAcKeyboard("ouk", curAc),
         fetchFn
       );
     }
-    await answerCallbackQuery(cfg, cqId, "Подтвердите переключение 220В OUKITEL", false, fetchFn);
+    await answerCallbackQuery(cfg, cqId, "Нажмите «Да», чтобы переключить розетки 220В", false, fetchFn);
     return;
   }
 
@@ -533,10 +608,17 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
     await answerCallbackQuery(
       cfg,
       cqId,
-      `✅ OUKITEL 220В: ${targetAc === 1 ? "ВКЛ" : "ВЫКЛ"}`,
+      targetAc === 1 ? "✅ Розетки Oukitel 220В ВКЛЮЧЕНЫ" : "⭕ Розетки Oukitel 220В ВЫКЛЮЧЕНЫ",
       false,
       fetchFn
     );
+    return;
+  }
+
+  if (data === "cb:ouk_chg_25" || data === "cb:ouk_chg_60" || data === "cb:ouk_chg_100") {
+    const pct = Number(data.split("_").pop());
+    const res = await handleOukitelChargePreset(cfg, pct, fetchFn);
+    await answerCallbackQuery(cfg, cqId, res.message, !res.ok, fetchFn);
     return;
   }
 
@@ -556,15 +638,17 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
       return;
     }
     if (messageId) {
+      const state = await loadState(cfg, fetchFn).catch(() => null);
+      const curEfAc = state?.ecoflow?.auto_ctrl?.ac_enabled ?? null;
       await editMessageReplyMarkup(
         cfg,
         cfg.telegramChatId,
         messageId,
-        buildConfirmAcKeyboard("ef"),
+        buildConfirmAcKeyboard("ef", curEfAc),
         fetchFn
       );
     }
-    await answerCallbackQuery(cfg, cqId, "Подтвердите переключение 220В EcoFlow", false, fetchFn);
+    await answerCallbackQuery(cfg, cqId, "Нажмите «Да», чтобы переключить розетки EcoFlow 220В", false, fetchFn);
     return;
   }
 
@@ -768,7 +852,11 @@ async function handleSlashCommand(cfg, message, fetchFn) {
   }
 
   if (cmd === "turbo" || cmd === "quiet") {
-    const res = await handleChargePreset(cfg, cmd, fetchFn);
+    const res = cfg.ecoflowActive
+      ? await handleChargePreset(cfg, cmd, fetchFn)
+      : cfg.oukitelActive
+        ? await handleOukitelChargePreset(cfg, cmd === "turbo" ? 100 : 25, fetchFn)
+        : await handleChargePreset(cfg, cmd, fetchFn);
     await sendMessage(
       cfg,
       cfg.telegramChatId,
