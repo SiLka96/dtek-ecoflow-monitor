@@ -313,15 +313,23 @@ export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken
     return iv > 0 && iv < 5940 ? iv : null;
   };
 
-  const remainMinutes = hasGrid
-    ? validMin(metrics.remain_charging_time)
-    : validMin(metrics.remain_time);
+  const remChg = validMin(metrics.remain_charging_time);
+  const remDsg = validMin(metrics.remain_time);
+  const isDischarging = !hasGrid && ((totalOut !== null && totalOut > 2) || remDsg !== null);
+  let gridStatus = "unknown";
+  if (hasGrid) {
+    gridStatus = "on";
+  } else if (isDischarging) {
+    gridStatus = "off";
+  }
+
+  const remainMinutes = hasGrid ? remChg : remDsg;
 
   const tempF = toFloat(metrics.temp);
   const chgLimF = toFloat(metrics.ac_charging_limit);
 
   return {
-    grid_status: hasGrid ? "on" : "off",
+    grid_status: gridStatus,
     soc: soc !== null ? Math.round(soc) : null,
     ac_enabled: acEnabled,
     dc_enabled: dcEnabled,
@@ -613,7 +621,7 @@ export async function setOukitelDcEnabled(cfg, state, enabled, fetchFn = fetch, 
 }
 
 export async function setOukitelChargeLimit(cfg, state, limitPct, fetchFn = fetch, retryOnAuth = true) {
-  const clamped = Math.max(1, Math.min(100, Math.round(Number(limitPct))));
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(limitPct))));
   return sendOukitelControl(
     cfg,
     state,

@@ -107,6 +107,54 @@ def _has_warned_slot_approaching(
     return False
 
 
+def _norm_slots(slots: list[dict[str, str]] | None) -> list[tuple[str, str]]:
+    return [
+        (str(s.get("start") or ""), str(s.get("end") or ""))
+        for s in (slots or [])
+        if isinstance(s, dict)
+    ]
+
+
+def should_notify_dtek_change(
+    mode: str,
+    dtek_cache: dict[str, Any] | None,
+    dtek_fresh: dict[str, Any],
+    prev_sig: str | None,
+    new_sig: str,
+) -> tuple[bool, list[dict[str, str]] | None]:
+    """
+    Decide if a DTEK change notification should be sent.
+    Suppresses false midnight rollover alerts when date_today flips to a new calendar day,
+    and suppresses noisy HYBRID status/text tweaks when today's outage slots did not change.
+    """
+    if prev_sig is None or new_sig == prev_sig:
+        return False, None
+
+    prev_status = dtek_cache.get("status") if isinstance(dtek_cache, dict) else None
+    curr_status = dtek_fresh.get("status")
+    old_date = dtek_cache.get("date_today") if isinstance(dtek_cache, dict) else None
+    new_date = dtek_fresh.get("date_today")
+    old_today_slots = dtek_cache.get("schedule_today") if isinstance(dtek_cache, dict) else None
+    new_today_slots = dtek_fresh.get("schedule_today") or []
+
+    if old_date and new_date and new_date != old_date:
+        old_tmrw_slots = (dtek_cache or {}).get("schedule_tomorrow") or []
+        if curr_status == "emergency":
+            return True, old_tmrw_slots
+        if old_tmrw_slots and _norm_slots(new_today_slots) != _norm_slots(old_tmrw_slots):
+            return True, old_tmrw_slots
+        return False, None
+
+    slots_changed = _norm_slots(old_today_slots) != _norm_slots(new_today_slots)
+    if slots_changed:
+        return True, old_today_slots
+    if curr_status == "emergency" and prev_status != "emergency":
+        return True, old_today_slots
+    if mode == "DTEK_ONLY" and curr_status != prev_status:
+        return True, old_today_slots
+    return False, None
+
+
 def _dtek_today_signature(dtek: dict[str, Any]) -> str:
     payload = {
         "status": dtek.get("status"),
@@ -266,7 +314,10 @@ def main() -> int:
                 ouk_state["warned_low_30"] = False
                 ouk_state["warned_low_23"] = False
 
-            ouk_state["grid_status"] = curr_ouk_grid
+            if curr_ouk_grid in ("on", "off"):
+                ouk_state["grid_status"] = curr_ouk_grid
+            elif prev_ouk_grid == "offline" or not prev_ouk_grid:
+                ouk_state["grid_status"] = curr_ouk_grid
             if ouk_data.get("soc") is not None:
                 ouk_state["last_soc"] = ouk_data["soc"]
             if ouk_data.get("ac_enabled") is not None:
@@ -296,6 +347,8 @@ def main() -> int:
     # 2. Early monitor of official @dtek_ua Telegram channel
     new_tg_post_id, tg_alerts = check_dtek_telegram_channel(state.get("last_dtek_tg_post_id"))
     state["last_dtek_tg_post_id"] = new_tg_post_id
+    if tg_alerts:
+        state["last_tg_emergency_ts"] = now_ts
     for tg_alert in tg_alerts:
         _notify(build_tg_channel_alert_message(tg_alert))
 
@@ -352,9 +405,12 @@ def main() -> int:
                 state["dtek_group"] = new_group
 
             prev_status = dtek_cache.get("status") if isinstance(dtek_cache, dict) else None
-            old_today_slots = dtek_cache.get("schedule_today") if isinstance(dtek_cache, dict) else None
+            old_date = dtek_cache.get("date_today") if isinstance(dtek_cache, dict) else None
+            new_date = dtek_fresh.get("date_today")
             prev_sig = state.get("last_dtek_signature")
             new_sig = _dtek_today_signature(dtek_fresh)
+            if old_date and new_date and new_date != old_date and not dtek_fresh.get("schedule_tomorrow"):
+                state["last_tomorrow_hash"] = None
 
             # Check if any previously warned slot was canceled by DTEK
             fresh_slots = _collect_slots_with_dt(dtek_fresh, now_kyiv)
@@ -405,10 +461,12 @@ def main() -> int:
             state["warned_slot_ids"] = warned_ids
             state["canceled_slot_ids"] = canceled_ids
 
-            # Notify on DTEK status / today's schedule changes (using reply thread when active outage exists)
+            # Notify only on meaningful same-day schedule or emergency changes (ignore midnight rollover)
+            notify_change, diff_old_slots = should_notify_dtek_change(
+                mode, dtek_cache, dtek_fresh, prev_sig, new_sig
+            )
             if (
-                prev_sig is not None
-                and new_sig != prev_sig
+                notify_change
                 and not eco_transition_to_off
                 and not ouk_transition_to_off
                 and not args.force_report
@@ -416,7 +474,7 @@ def main() -> int:
                 curr_dtek_status = dtek_fresh.get("status")
                 active_reply = state.get("active_outage_message_id")
                 sent_id = _notify(
-                    build_dtek_change_message(dtek_fresh, eco_data, prev_status, old_today_slots, ouk=ouk_data),
+                    build_dtek_change_message(dtek_fresh, eco_data, prev_status, diff_old_slots, ouk=ouk_data),
                     reply_to=active_reply,
                 )
                 if curr_dtek_status in ("stabilization", "planned", "emergency", "outage"):

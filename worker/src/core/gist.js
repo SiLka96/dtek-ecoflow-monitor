@@ -19,6 +19,8 @@ export function defaultState() {
     active_outage_message_id: null,
     last_dtek_tg_post_id: null,
     auto_control_paused: false,
+    economy_mode: false,
+    last_tg_emergency_ts: null,
     manual_override: null,
     last_manual_dtek_trigger: null,
     ecoflow: {
@@ -34,6 +36,9 @@ export function defaultState() {
         ac_chg_watts: null,
         max_chg_soc: null,
         ac_enabled: null,
+        night_ac_off: false,
+        night_ac_auto_off: false,
+        night_ac_applied_date: null,
       },
     },
     oukitel: {
@@ -49,6 +54,9 @@ export function defaultState() {
       ac_enabled: null,
       dc_enabled: null,
       ac_chg_limit: null,
+      night_ac_off: false,
+      night_ac_auto_off: false,
+      night_ac_applied_date: null,
     },
   };
 }

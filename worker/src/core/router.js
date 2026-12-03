@@ -4,6 +4,7 @@ import {
   fetchEcoFlowStatus,
   setEcoFlowAcChargeWatts,
   setEcoFlowAcEnabled,
+  setEcoFlowMaxChgSoc,
 } from "./ecoflow.js";
 import { fetchOukitelStatus, setOukitelAcEnabled, setOukitelChargeLimit, setOukitelDcEnabled } from "./oukitel.js";
 import {
@@ -38,6 +39,7 @@ function extractDualTitleSocs(title) {
 }
 
 function prepareChatTitleAction(cfg, state, ecoData, oukData, fetchFn) {
+  if (!cfg.autoChatTitle) return null;
   const voltageAnomaly = Boolean(state?.ecoflow?.voltage_anomaly);
   const { title, statusKey, soc, dynamicSoc } = determineChatTitle(
     cfg,
@@ -193,8 +195,13 @@ function applyStationSnapshotToState(state, ecoData, oukData) {
     }
   }
   if (oukData && state.oukitel) {
-    if (oukData.grid_status && oukData.grid_status !== "offline") {
+    if (oukData.grid_status === "on" || oukData.grid_status === "off") {
       state.oukitel.grid_status = oukData.grid_status;
+    } else if (oukData.grid_status === "unknown") {
+      const prevOuk = state.oukitel.grid_status;
+      if (!prevOuk || prevOuk === "offline" || (prevOuk === "off" && state.dtek_cache?.status === "on")) {
+        state.oukitel.grid_status = "unknown";
+      }
     } else if (oukData.api_ok && oukData.grid_status === "offline") {
       state.oukitel.offline_streak = Number(state.oukitel.offline_streak || 0) + 1;
       if (state.oukitel.offline_streak >= 2) {
@@ -390,6 +397,270 @@ async function handleOukitelChargePreset(cfg, pct, fetchFn) {
   };
 }
 
+function getKyivClock(nowDate = new Date()) {
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Kyiv",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const m = {};
+  for (const p of fmt.formatToParts(nowDate)) {
+    if (p.type !== "literal") m[p.type] = p.value;
+  }
+  const hourNum = Number(m.hour) % 24;
+  const minuteNum = Number(m.minute);
+  return {
+    dateStr: `${m.year}-${m.month}-${m.day}`,
+    hourNum,
+    minuteNum,
+  };
+}
+
+function parseSlotKyivEpochMs(dateStr, hhmm) {
+  const [y, mo, d] = String(dateStr || "").split("-").map(Number);
+  if (!y || !mo || !d) return null;
+  if (hhmm === "24:00") {
+    return Date.UTC(y, mo - 1, d + 1, 0, 0) - 2 * 3600 * 1000;
+  }
+  const [h, mi] = String(hhmm || "").split(":").map(Number);
+  if (!Number.isFinite(h) || !Number.isFinite(mi)) return null;
+  // Approximate offset via Intl to Kyiv UTC offset on that day
+  const approxUtc = Date.UTC(y, mo - 1, d, h, mi);
+  const kyivAtApprox = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Kyiv",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date(approxUtc));
+  const km = {};
+  for (const p of kyivAtApprox) if (p.type !== "literal") km[p.type] = p.value;
+  const diffMin = ((Number(km.hour) % 24) - h) * 60 + (Number(km.minute) - mi);
+  return approxUtc - diffMin * 60 * 1000;
+}
+
+function evaluateEconomyUrgency(state, nowDate = new Date()) {
+  const dtek = state?.dtek_cache || null;
+  const nowMs = nowDate.getTime();
+  const tgTs = state?.last_tg_emergency_ts;
+  const tgEmergency = tgTs !== null && tgTs !== undefined && nowMs / 1000 - Number(tgTs) <= 3 * 3600;
+  const isEmergency = dtek?.status === "emergency" || tgEmergency;
+
+  let outageSoon = false;
+  if (dtek) {
+    const todayStr = dtek.date_today || getKyivClock(nowDate).dateStr;
+    const tmrwStr = dtek.date_tomorrow || getKyivClock(new Date(nowMs + 86400000)).dateStr;
+    for (const [dStr, key] of [
+      [todayStr, "schedule_today"],
+      [tmrwStr, "schedule_tomorrow"],
+    ]) {
+      for (const s of dtek[key] || []) {
+        const sMs = parseSlotKyivEpochMs(dStr, s.start);
+        const eMs = parseSlotKyivEpochMs(dStr, s.end);
+        if (sMs === null || eMs === null) continue;
+        const endMs = eMs <= sMs ? eMs + 86400000 : eMs;
+        if (sMs <= nowMs && nowMs < endMs) {
+          outageSoon = true;
+          break;
+        }
+        const deltaMin = (sMs - nowMs) / 60000;
+        if (deltaMin > 0 && deltaMin <= 90) {
+          outageSoon = true;
+          break;
+        }
+      }
+      if (outageSoon) break;
+    }
+  }
+  return { outageSoon, isEmergency };
+}
+
+async function handleToggleNightAc(cfg, target, fetchFn) {
+  const isOuk = target === "ouk";
+  const label = isOuk ? "Oukitel" : "EcoFlow";
+  if ((isOuk && !cfg.oukitelActive) || (!isOuk && !cfg.ecoflowActive)) {
+    return { ok: false, message: `ℹ️ ${label} не подключена.` };
+  }
+  if ((isOuk && !cfg.oukitelAutoControl) || (!isOuk && !cfg.ecoflowAutoControl)) {
+    return { ok: false, message: `⚠️ Управление ${label} отключено.` };
+  }
+
+  const nowDate = new Date();
+  const { dateStr, hourNum } = getKyivClock(nowDate);
+  const inNightWindow = hourNum >= 0 && hourNum < 9;
+
+  const pre = await loadState(cfg, fetchFn);
+  const { ecoData, oukData } = await pollActiveStations(cfg, pre, fetchFn);
+  const wasOn = isOuk ? Boolean(pre.oukitel?.night_ac_off) : Boolean(pre.ecoflow?.auto_ctrl?.night_ac_off);
+  const nextNightOff = !wasOn;
+
+  let turnedOffNow = false;
+  let nightAppliedDate = null;
+  let nightAutoOff = false;
+
+  if (nextNightOff && inNightWindow && !pre.auto_control_paused) {
+    if (isOuk && oukData?.api_ok && oukData.grid_status !== "offline") {
+      nightAppliedDate = dateStr;
+      if (Number(oukData.ac_enabled ?? pre.oukitel?.ac_enabled) === 1) {
+        const res = await setOukitelAcEnabled(cfg, pre, false, fetchFn);
+        if (res.ok) {
+          oukData.ac_enabled = 0;
+          turnedOffNow = true;
+          nightAutoOff = true;
+        }
+      }
+    } else if (!isOuk && ecoData?.api_ok && ecoData.grid_status !== "offline") {
+      nightAppliedDate = dateStr;
+      if (Number(ecoData.ac_enabled ?? pre.ecoflow?.auto_ctrl?.ac_enabled) === 1) {
+        const res = await setEcoFlowAcEnabled(cfg, 0, fetchFn);
+        if (res.ok) {
+          ecoData.ac_enabled = 0;
+          turnedOffNow = true;
+          nightAutoOff = true;
+        }
+      }
+    }
+  }
+
+  const { state } = await updateState(
+    cfg,
+    (s) => {
+      applyStationSnapshotToState(s, ecoData, oukData);
+      if (isOuk) {
+        s.oukitel = s.oukitel || {};
+        s.oukitel.night_ac_off = nextNightOff;
+        s.oukitel.night_ac_auto_off = nextNightOff ? nightAutoOff : false;
+        s.oukitel.night_ac_applied_date = nextNightOff ? nightAppliedDate : null;
+        if (turnedOffNow) s.oukitel.ac_enabled = 0;
+      } else {
+        s.ecoflow = s.ecoflow || {};
+        s.ecoflow.auto_ctrl = s.ecoflow.auto_ctrl || {};
+        s.ecoflow.auto_ctrl.night_ac_off = nextNightOff;
+        s.ecoflow.auto_ctrl.night_ac_auto_off = nextNightOff ? nightAutoOff : false;
+        s.ecoflow.auto_ctrl.night_ac_applied_date = nextNightOff ? nightAppliedDate : null;
+        if (turnedOffNow) s.ecoflow.auto_ctrl.ac_enabled = 0;
+      }
+    },
+    fetchFn
+  );
+
+  const beforeMeta = structuredClone(state);
+  await syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn);
+  if (dashboardMetaChanged(beforeMeta, state)) {
+    await updateState(cfg, (s) => applyDashboardMetaToState(s, state), fetchFn);
+  }
+
+  if (!nextNightOff) {
+    return { ok: true, message: `☀️ Ночь ${label} (220В выкл 00–09): ВЫКЛ` };
+  }
+  if (turnedOffNow) {
+    return { ok: true, message: `🌙 Ночь ${label}: ВКЛ — розетки 220В отключены до 09:00` };
+  }
+  return { ok: true, message: `✅ Ночь ${label} (220В выкл 00–09): ВКЛ` };
+}
+
+async function handleToggleEconomy(cfg, fetchFn) {
+  if (!cfg.hasAutoControl) {
+    return { ok: false, message: "⚠️ Нет активных станций с автоуправлением." };
+  }
+  const nowDate = new Date();
+  const nowSec = Math.floor(nowDate.getTime() / 1000);
+  const { hourNum } = getKyivClock(nowDate);
+  const inNightTariff = hourNum >= 23 || hourNum < 6;
+
+  const pre = await loadState(cfg, fetchFn);
+  const nextEconomy = !Boolean(pre.economy_mode);
+  const { ecoData, oukData } = await pollActiveStations(cfg, pre, fetchFn);
+  const { outageSoon, isEmergency } = evaluateEconomyUrgency(pre, nowDate);
+  const overrideActive = Number(pre.manual_override?.expires_at || 0) > nowSec;
+
+  let detailNote = nextEconomy
+    ? inNightTariff
+      ? "ночной тариф, заряд разрешён"
+      : "днём заряд на паузе до 23:00"
+    : "обычный режим";
+  let nextOukLim = null;
+  let nextEcoMax = null;
+
+  if (!pre.auto_control_paused && !overrideActive) {
+    if (cfg.oukitelActive && cfg.oukitelAutoControl && oukData?.api_ok && oukData.grid_status !== "offline") {
+      const gridAllows = oukData.grid_status === "on" || (oukData.grid_status === "unknown" && pre.dtek_cache?.status === "on");
+      const curLim = oukData.ac_chg_limit ?? pre.oukitel?.ac_chg_limit;
+      if (gridAllows) {
+        let targetPct = null;
+        if (nextEconomy) {
+          const soc = Number(oukData.soc ?? pre.oukitel?.last_soc ?? 100);
+          if (inNightTariff) {
+            targetPct = outageSoon && soc < 85 ? 100 : 60;
+          } else if (soc < 60 && (outageSoon || isEmergency)) {
+            targetPct = 100;
+            detailNote = "дозаряд <60% перед отключением";
+          } else {
+            targetPct = 0;
+          }
+        } else if (curLim === 0) {
+          targetPct = 60;
+        }
+        if (targetPct !== null && targetPct !== curLim) {
+          const res = await setOukitelChargeLimit(cfg, pre, targetPct, fetchFn);
+          if (res.ok) {
+            oukData.ac_chg_limit = targetPct;
+            nextOukLim = targetPct;
+          }
+        }
+      }
+    }
+
+    if (cfg.ecoflowActive && cfg.ecoflowAutoControl && ecoData?.api_ok && ecoData.grid_status !== "offline") {
+      const minDsg = Number(ecoData.min_dsg_soc || 20);
+      const curMax = ecoData.max_chg_soc ?? pre.ecoflow?.auto_ctrl?.max_chg_soc;
+      let targetMax = null;
+      if (nextEconomy) {
+        const soc = ecoData.soc ?? pre.ecoflow?.last_soc;
+        if (inNightTariff) {
+          targetMax = 100;
+        } else if (soc !== null && soc !== undefined && Number(soc) < 60 && (outageSoon || isEmergency)) {
+          targetMax = 60;
+          detailNote = "дозаряд <60% перед отключением";
+        } else {
+          targetMax = Math.max(30, minDsg);
+        }
+      } else if (curMax !== null && curMax !== undefined && Number(curMax) < 85) {
+        targetMax = 85;
+      }
+      if (targetMax !== null && targetMax !== curMax) {
+        const res = await setEcoFlowMaxChgSoc(cfg, targetMax, fetchFn);
+        if (res.ok) nextEcoMax = targetMax;
+      }
+    }
+  }
+
+  const { state } = await updateState(
+    cfg,
+    (s) => {
+      applyStationSnapshotToState(s, ecoData, oukData);
+      s.economy_mode = nextEconomy;
+      if (nextOukLim !== null) s.oukitel.ac_chg_limit = nextOukLim;
+      if (nextEcoMax !== null && s.ecoflow?.auto_ctrl) s.ecoflow.auto_ctrl.max_chg_soc = nextEcoMax;
+    },
+    fetchFn
+  );
+
+  const beforeMeta = structuredClone(state);
+  await syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn);
+  if (dashboardMetaChanged(beforeMeta, state)) {
+    await updateState(cfg, (s) => applyDashboardMetaToState(s, state), fetchFn);
+  }
+
+  return {
+    ok: true,
+    message: nextEconomy ? `💸 Экономия (23–06) ВКЛ: ${detailNote}` : "⚖️ Экономия (23–06) ВЫКЛ",
+  };
+}
+
 async function handleOukitelPortAsk(cfg, cqId, messageId, port, fetchFn) {
   if (!cfg.oukitelActive) {
     await answerCallbackQuery(cfg, cqId, "OUKITEL не подключена", false, fetchFn);
@@ -582,7 +853,14 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
     const fmtToastPart = (label, d) => {
       if (!d || !d.api_ok) return `${label} не отвечает`;
       const socStr = d.soc !== null && d.soc !== undefined ? `${d.soc}%` : "?%";
-      const gStr = d.grid_status === "on" ? "220В" : d.grid_status === "off" ? "АКБ" : "офлайн";
+      const gStr =
+        d.grid_status === "on"
+          ? "220В"
+          : d.grid_status === "off"
+            ? "АКБ"
+            : d.grid_status === "unknown"
+              ? "0 Вт"
+              : "офлайн";
       return `${label} ${socStr} (${gStr})`;
     };
 
@@ -813,6 +1091,18 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
   if (data === "cb:ef_turbo" || data === "cb:ef_quiet") {
     const modeName = data === "cb:ef_turbo" ? "turbo" : "quiet";
     const res = await handleChargePreset(cfg, modeName, fetchFn);
+    await answerCallbackQuery(cfg, cqId, res.message, !res.ok, fetchFn);
+    return;
+  }
+
+  if (data === "cb:ouk_night_ac" || data === "cb:ef_night_ac") {
+    const res = await handleToggleNightAc(cfg, data === "cb:ouk_night_ac" ? "ouk" : "ef", fetchFn);
+    await answerCallbackQuery(cfg, cqId, res.message, !res.ok, fetchFn);
+    return;
+  }
+
+  if (data === "cb:toggle_economy") {
+    const res = await handleToggleEconomy(cfg, fetchFn);
     await answerCallbackQuery(cfg, cqId, res.message, !res.ok, fetchFn);
     return;
   }

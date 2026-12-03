@@ -354,6 +354,41 @@ export async function setEcoFlowAcChargeWatts(cfg, watts, fetchFn = fetch) {
   }
 }
 
+export async function setEcoFlowMaxChgSoc(cfg, maxChgSoc, fetchFn = fetch) {
+  if (!cfg.ecoflowActive) {
+    return { ok: false, error: "EcoFlow не подключена" };
+  }
+  if (!cfg.ecoflowAutoControl) {
+    return { ok: false, error: "Управление EcoFlow отключено (ECOFLOW_AUTO_CONTROL=false)" };
+  }
+  const clamped = Math.max(30, Math.min(100, Math.round(Number(maxChgSoc))));
+  const payload = {
+    id: cmdId(),
+    version: "1.0",
+    sn: cfg.ecoflowSn,
+    moduleType: 2,
+    operateType: "upsConfig",
+    params: {
+      maxChgSoc: clamped,
+    },
+  };
+  try {
+    const res = await signedEcoflowRequest(
+      cfg,
+      "PUT",
+      "/iot-open/sign/device/quota",
+      { jsonBody: payload },
+      fetchFn
+    );
+    if (String(res?.code ?? "") === "0") {
+      return { ok: true, max_chg_soc: clamped };
+    }
+    return { ok: false, error: redactText(res?.message || `code ${res?.code}`, cfg) };
+  } catch (err) {
+    return { ok: false, error: redactText(err?.message || "API error", cfg) };
+  }
+}
+
 export async function setEcoFlowAcEnabled(cfg, enabled, fetchFn = fetch) {
   if (!cfg.ecoflowActive) {
     return { ok: false, error: "EcoFlow не подключена" };

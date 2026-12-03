@@ -42,6 +42,7 @@ export function loadConfig(env = {}) {
   const oukitelPassword = cleanStr(env.OUKITEL_PASSWORD);
   const oukitelRegion = cleanStr(env.OUKITEL_REGION);
   const oukitelAutoControl = parseBool(env.OUKITEL_AUTO_CONTROL, false);
+  const autoChatTitle = parseBool(env.AUTO_CHAT_TITLE, true);
 
   const ecoflowActive = Boolean(ecoflowAccessKey && ecoflowSecretKey && ecoflowSn);
   const oukitelActive = Boolean(oukitelEmail && oukitelPassword && oukitelRegion);
@@ -68,6 +69,7 @@ export function loadConfig(env = {}) {
     oukitelPassword,
     oukitelRegion,
     oukitelAutoControl,
+    autoChatTitle,
     ecoflowActive,
     oukitelActive,
     hasAutoControl,

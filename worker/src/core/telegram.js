@@ -155,87 +155,93 @@ export function formatSlots(slots) {
   return slots.map((s) => `${s.start}–${s.end}`).join(", ");
 }
 
+function formatVoltageSuffix(includeVoltage, vol, freq) {
+  if (!includeVoltage || vol === null || vol === undefined) return "";
+  if (freq !== null && freq !== undefined) {
+    return ` · ${Math.round(vol)} В (${Number(freq).toFixed(1)} Гц)`;
+  }
+  return ` · ${Math.round(vol)} В`;
+}
+
 export function formatEcoflowLine(eco, includeVoltage = false) {
   if (!eco) return "";
   const gs = eco.grid_status;
   if (gs === "offline") {
-    return "🔋 <b>EcoFlow:</b> нет связи с облаком";
+    return "📡 <b>EcoFlow:</b> нет связи с облаком";
   }
   const socStr = eco.soc !== null && eco.soc !== undefined ? `${eco.soc}%` : "?%";
-  const parts = [`🔋 <b>EcoFlow:</b> ${socStr}`];
   const wIn = eco.watts_in;
   const wOut = eco.watts_out;
   const rem = eco.remain_minutes;
-  const vol = eco.ac_in_vol_v;
-  const freq = eco.ac_in_freq_hz;
+  const volStr = formatVoltageSuffix(includeVoltage, eco.ac_in_vol_v, eco.ac_in_freq_hz);
+  const acOn = eco.ac_enabled;
 
+  let head;
   if (gs === "off") {
-    if (wOut !== null && wOut !== undefined) parts.push(`нагрузка ${wOut} Вт`);
-    if (rem !== null && rem !== undefined) parts.push(`хватит ~${formatDurationMinutes(rem)}`);
+    const tail = rem !== null && rem !== undefined ? ` · хватит ~${formatDurationMinutes(rem)}` : "";
+    head = `🔋 <b>EcoFlow:</b> <b>${socStr}</b> (от батареи${tail})`;
   } else {
-    if (wIn !== null && wIn !== undefined && wIn > 5) parts.push(`зарядка ${wIn} Вт`);
-    if (wOut !== null && wOut !== undefined) parts.push(`нагрузка ${wOut} Вт`);
-    if (includeVoltage && vol !== null && vol !== undefined) {
-      let vStr = `${Math.round(vol)} В`;
-      if (freq !== null && freq !== undefined) {
-        vStr += ` (${Number(freq).toFixed(1)} Гц)`;
-      }
-      parts.push(vStr);
-    }
-    if (rem !== null && rem !== undefined && (wIn ?? 0) > 5) {
-      parts.push(`до цели ~${formatDurationMinutes(rem)}`);
-    }
+    head = `🔋 <b>EcoFlow:</b> <b>${socStr}</b> (от сети${volStr})`;
   }
-  return parts.join(" · ");
+
+  const details = [];
+  if (gs !== "off" && wIn !== null && wIn !== undefined && wIn > 5) {
+    const remChg = rem !== null && rem !== undefined ? ` (~${formatDurationMinutes(rem)})` : "";
+    details.push(`📥 зарядка ${wIn} Вт${remChg}`);
+  }
+  if (wOut !== null && wOut !== undefined) {
+    details.push(`📤 нагрузка ${wOut} Вт`);
+  }
+  if (acOn !== null && acOn !== undefined) {
+    details.push(Number(acOn) === 1 ? "220В: ВКЛ" : "220В: ВЫКЛ");
+  }
+  return details.length > 0 ? `${head}\n└ ${details.join(" · ")}` : head;
 }
 
 export function formatOukitelLine(ouk, includeVoltage = false) {
   if (!ouk) return "";
   const gs = ouk.grid_status;
   if (gs === "offline") {
-    return "🔋 <b>OUKITEL:</b> нет связи с облаком";
+    return "📡 <b>OUKITEL:</b> нет связи с облаком";
   }
   const socStr = ouk.soc !== null && ouk.soc !== undefined ? `${ouk.soc}%` : "?%";
-  const parts = [`🔋 <b>OUKITEL:</b> ${socStr}`];
   const wIn = ouk.watts_in;
   const wOut = ouk.watts_out;
   const rem = ouk.remain_minutes;
-  const vol = ouk.ac_in_vol_v;
-  const freq = ouk.ac_in_freq_hz;
+  const volStr = formatVoltageSuffix(includeVoltage, ouk.ac_in_vol_v, ouk.ac_in_freq_hz);
   const acOn = ouk.ac_enabled;
   const dcOn = ouk.dc_enabled;
   const chgLim = ouk.ac_chg_limit;
 
+  let head;
   if (gs === "off") {
-    parts.push("от батареи");
-    if (wOut !== null && wOut !== undefined) parts.push(`нагрузка ${wOut} Вт`);
-    if (rem !== null && rem !== undefined) parts.push(`хватит ~${formatDurationMinutes(rem)}`);
+    const tail = rem !== null && rem !== undefined ? ` · хватит ~${formatDurationMinutes(rem)}` : "";
+    head = `🔋 <b>OUKITEL:</b> <b>${socStr}</b> (от батареи${tail})`;
+  } else if (gs === "unknown") {
+    head = `🔋 <b>OUKITEL:</b> <b>${socStr}</b> (ожидание · 0 Вт)`;
   } else {
-    if (includeVoltage && vol !== null && vol !== undefined) {
-      let vStr = `${Math.round(vol)} В`;
-      if (freq !== null && freq !== undefined) {
-        vStr += ` (${Number(freq).toFixed(1)} Гц)`;
-      }
-      parts.push(vStr);
-    } else {
-      parts.push("от сети");
-    }
-    if (wIn !== null && wIn !== undefined && wIn > 5) parts.push(`вход ${wIn} Вт`);
-    if (wOut !== null && wOut !== undefined) parts.push(`нагрузка ${wOut} Вт`);
-    if (rem !== null && rem !== undefined && (wIn ?? 0) > 5) {
-      parts.push(`до цели ~${formatDurationMinutes(rem)}`);
-    }
+    head = `🔋 <b>OUKITEL:</b> <b>${socStr}</b> (от сети${volStr})`;
+  }
+
+  const details = [];
+  if (gs === "on" && wIn !== null && wIn !== undefined && wIn > 5) {
+    const remChg = rem !== null && rem !== undefined ? ` (~${formatDurationMinutes(rem)})` : "";
+    details.push(`📥 вход ${wIn} Вт${remChg}`);
+  }
+  if (wOut !== null && wOut !== undefined && (gs !== "unknown" || wOut > 0)) {
+    details.push(`📤 нагрузка ${wOut} Вт`);
   }
   if (acOn !== null && acOn !== undefined) {
-    parts.push(Number(acOn) === 1 ? "розетки 220В: ВКЛ" : "розетки 220В: ВЫКЛ");
+    details.push(Number(acOn) === 1 ? "220В: ВКЛ" : "220В: ВЫКЛ");
   }
   if (dcOn !== null && dcOn !== undefined) {
-    parts.push(Number(dcOn) === 1 ? "USB/12В: ВКЛ" : "USB/12В: ВЫКЛ");
+    details.push(Number(dcOn) === 1 ? "USB/12В: ВКЛ" : "USB/12В: ВЫКЛ");
   }
   if (chgLim !== null && chgLim !== undefined) {
-    parts.push(`заряд ${Math.round(Number(chgLim))}%`);
+    const limI = Math.round(Number(chgLim));
+    details.push(limI === 0 ? "заряд: ⏸ 0% (до 23:00)" : `заряд: ${limI}%`);
   }
-  return parts.join(" · ");
+  return details.length > 0 ? `${head}\n└ ${details.join(" · ")}` : head;
 }
 
 function pickPrimaryStation(eco, ouk) {
@@ -320,6 +326,7 @@ export function buildDashboardKeyboard(cfg, state = null) {
     const oukAc = oukSt.ac_enabled;
     const oukDc = oukSt.dc_enabled;
     const oukLim = oukSt.ac_chg_limit;
+    const oukNight = Boolean(oukSt.night_ac_off);
     rows.push([{ text: portToggleLabel("Розетки Oukitel", oukAc), callback_data: "cb:ouk_ac_ask" }]);
     rows.push([{ text: portToggleLabel("USB / 12В Oukitel", oukDc), callback_data: "cb:ouk_dc_ask" }]);
     rows.push([
@@ -327,19 +334,44 @@ export function buildDashboardKeyboard(cfg, state = null) {
       { text: `${oukLim === 60 ? "✓ " : ""}⚖️ Заряд 60%`, callback_data: "cb:ouk_chg_60" },
       { text: `${oukLim === 100 ? "✓ " : ""}⚡ Заряд 100%`, callback_data: "cb:ouk_chg_100" },
     ]);
+    rows.push([
+      {
+        text: oukNight
+          ? "✅ Ночь Oukitel (220В выкл 00–09): ВКЛ"
+          : "🌙 Ночь Oukitel (220В выкл 00–09): ВЫКЛ",
+        callback_data: "cb:ouk_night_ac",
+      },
+    ]);
   }
 
   if (cfg.ecoflowActive) {
-    const ecoAc = st.ecoflow?.auto_ctrl?.ac_enabled;
+    const ecoCtrl = st.ecoflow?.auto_ctrl && typeof st.ecoflow.auto_ctrl === "object" ? st.ecoflow.auto_ctrl : {};
+    const ecoAc = ecoCtrl.ac_enabled;
+    const ecoNight = Boolean(ecoCtrl.night_ac_off);
     rows.push([
       { text: "⚡ EcoFlow: Быстро 800Вт", callback_data: "cb:ef_turbo" },
       { text: "🌙 EcoFlow: Тихо 250Вт", callback_data: "cb:ef_quiet" },
     ]);
     rows.push([{ text: portToggleLabel("Розетки EcoFlow", ecoAc), callback_data: "cb:ef_ac_ask" }]);
+    rows.push([
+      {
+        text: ecoNight
+          ? "✅ Ночь EcoFlow (220В выкл 00–09): ВКЛ"
+          : "🌙 Ночь EcoFlow (220В выкл 00–09): ВЫКЛ",
+        callback_data: "cb:ef_night_ac",
+      },
+    ]);
   }
 
   if (cfg.hasAutoControl) {
+    const ecoMode = Boolean(st.economy_mode);
     const paused = Boolean(st.auto_control_paused);
+    rows.push([
+      {
+        text: ecoMode ? "✅ Экономия (заряд 23–06): ВКЛ" : "💸 Экономия (заряд 23–06): ВЫКЛ",
+        callback_data: "cb:toggle_economy",
+      },
+    ]);
     rows.push([
       {
         text: paused ? "⏸ Авто-режим: НА ПАУЗЕ" : "🤖 Авто-режим: ВКЛ",
@@ -369,18 +401,31 @@ export function buildConfirmAcKeyboard(target, currentState = null, port = "ac")
   };
 }
 
-function formatControlStatusLines(state, nowSec) {
+function formatControlStatusLines(state, nowDate = new Date()) {
   if (!state || typeof state !== "object") return [];
+  const nowSec = Math.floor(nowDate.getTime() / 1000);
+  const { hourNum } = getKyivParts(nowDate);
   const lines = [];
   if (state.auto_control_paused) {
     lines.push("⏸ <b>Авто-режим на паузе</b>");
+  }
+  if (state.economy_mode) {
+    const inNight = hourNum >= 23 || hourNum < 6;
+    const phase = inNight ? "ночной тариф, заряд разрешён" : "днём пауза (дозаряд &lt;60% перед откл.)";
+    lines.push(`💸 <b>Экономия (23:00–06:00):</b> ${phase}`);
+  }
+  const nightStations = [];
+  if (state.oukitel?.night_ac_off) nightStations.push("Oukitel");
+  if (state.ecoflow?.auto_ctrl?.night_ac_off) nightStations.push("EcoFlow");
+  if (nightStations.length > 0) {
+    lines.push(`🌙 <b>Ночь 220В (00:00–09:00):</b> ${nightStations.join(", ")}`);
   }
   const ov = state.manual_override;
   if (ov && typeof ov === "object" && ov.expires_at !== null && ov.expires_at !== undefined) {
     const exp = Number(ov.expires_at);
     if (Number.isFinite(exp) && exp > nowSec) {
       const until = formatKyivHHMM(exp);
-      const suffix = ov.watts ? ` (${ov.watts} Вт)` : ov.pct ? ` (${ov.pct}%)` : "";
+      const suffix = ov.watts ? ` (${ov.watts} Вт)` : ov.pct !== undefined && ov.pct !== null ? ` (${ov.pct}%)` : "";
       lines.push(`🖐 <b>Ручная зарядка до ${until}</b>${suffix}`);
     }
   }
@@ -438,7 +483,7 @@ export function buildPinnedDashboard(cfg, dtek, eco, state = null, nowDate = new
     lines.push("", ...stationLines);
   }
 
-  const ctrlLines = formatControlStatusLines(state, nowSec);
+  const ctrlLines = formatControlStatusLines(state, nowDate);
   if (ctrlLines.length > 0) {
     lines.push("", ...ctrlLines);
   }
@@ -451,7 +496,7 @@ export function determineChatTitle(cfg, dtek, eco, voltageAnomaly = false, ouk =
   const dtekStatus = dtek?.status || "dtek_unavailable";
   const primary = pickPrimaryStation(eco, ouk);
 
-  if (cfg.mode === "HYBRID" && primary) {
+  if (cfg.mode === "HYBRID" && primary && ["on", "off", "offline"].includes(primary.grid_status)) {
     const gs = primary.grid_status;
     const soc = primary.soc;
     let socStr;
@@ -490,11 +535,11 @@ export function buildStatusMessage(cfg, dtek, eco, state = null, nowDate = new D
     lines.push(formatEcoflowLine(eco, true) || "🔋 <b>EcoFlow:</b> нет данных");
   }
   if (cfg.oukitelActive) {
-    lines.push(formatOukitelLine(ouk, true) || "🔋 <b>OUKITEL:</b> нет данных");
+    lines.push("", formatOukitelLine(ouk, true) || "🔋 <b>OUKITEL:</b> нет данных");
   }
-  const ctrlLines = formatControlStatusLines(state, Math.floor(nowDate.getTime() / 1000));
+  const ctrlLines = formatControlStatusLines(state, nowDate);
   if (ctrlLines.length > 0) {
-    lines.push(...ctrlLines);
+    lines.push("", ...ctrlLines);
   }
   return lines.join("\n");
 }
@@ -653,79 +698,13 @@ export async function runWithServiceCleanup(cfg, chatId, actions, fetchFn = fetc
     return { ran: false, expectedCount: 0, deleted: [] };
   }
 
-  let m1 = null;
-  let m2 = null;
   let expectedCount = 0;
-  let hadPhotoSuccess = false;
-  const deleted = [];
-
-  try {
-    try {
-      const b1 = await callTelegram(
-        cfg,
-        "sendMessage",
-        { chat_id: chatId, text: ".", disable_notification: true },
-        fetchFn
-      );
-      if (b1?.message_id !== null && b1?.message_id !== undefined) {
-        m1 = Number(b1.message_id);
-      }
-    } catch (err) {
-      console.warn(`[tg] beacon m1 failed: ${redactText(err?.message || "error", cfg)}`);
-    }
-
-    for (const act of actions) {
-      const ok = await act.run();
-      if (ok) {
-        expectedCount += 1;
-        if (act.type === "setChatPhoto" || act.isPhoto) {
-          hadPhotoSuccess = true;
-        }
-      }
-    }
-
-    if (hadPhotoSuccess) {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-    }
-
-    if (m1 !== null) {
-      try {
-        const b2 = await callTelegram(
-          cfg,
-          "sendMessage",
-          { chat_id: chatId, text: ".", disable_notification: true },
-          fetchFn
-        );
-        if (b2?.message_id !== null && b2?.message_id !== undefined) {
-          m2 = Number(b2.message_id);
-        }
-      } catch (err) {
-        console.warn(`[tg] beacon m2 failed: ${redactText(err?.message || "error", cfg)}`);
-      }
-    }
-  } finally {
-    const toDelete = [];
-    if (m1 !== null && m2 !== null && m2 > m1) {
-      const gap = m2 - m1 - 1;
-      if (gap <= expectedCount) {
-        for (let id = m1; id <= m2; id += 1) {
-          toDelete.push(id);
-        }
-      } else {
-        toDelete.push(m1, m2);
-      }
-    } else {
-      if (m1 !== null) toDelete.push(m1);
-      if (m2 !== null) toDelete.push(m2);
-    }
-
-    for (const msgId of toDelete) {
-      const ok = await safeDeleteMessage(cfg, chatId, msgId, fetchFn);
-      if (ok) deleted.push(msgId);
-    }
+  for (const act of actions) {
+    const ok = await act.run();
+    if (ok) expectedCount += 1;
   }
 
-  return { ran: true, expectedCount, m1, m2, deleted };
+  return { ran: true, expectedCount, m1: null, m2: null, deleted: [] };
 }
 
 export async function setMyCommands(cfg, commands = BOT_COMMANDS, scope = null, fetchFn = fetch) {

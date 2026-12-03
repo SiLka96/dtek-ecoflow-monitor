@@ -28,6 +28,8 @@ def default_state() -> dict[str, Any]:
         "active_outage_message_id": None,
         "last_dtek_tg_post_id": None,
         "auto_control_paused": False,
+        "economy_mode": False,
+        "last_tg_emergency_ts": None,
         "manual_override": None,
         "last_manual_dtek_trigger": None,
         "ecoflow": {
@@ -43,6 +45,9 @@ def default_state() -> dict[str, Any]:
                 "ac_chg_watts": None,
                 "max_chg_soc": None,
                 "ac_enabled": None,
+                "night_ac_off": False,
+                "night_ac_auto_off": False,
+                "night_ac_applied_date": None,
             },
         },
         "oukitel": {
@@ -58,6 +63,9 @@ def default_state() -> dict[str, Any]:
             "ac_enabled": None,
             "dc_enabled": None,
             "ac_chg_limit": None,
+            "night_ac_off": False,
+            "night_ac_auto_off": False,
+            "night_ac_applied_date": None,
         },
     }
 
@@ -98,6 +106,7 @@ def _merge_defaults(loaded: dict[str, Any]) -> dict[str, Any]:
 
 WORKER_OWNED_KEYS = (
     "auto_control_paused",
+    "economy_mode",
     "manual_override",
     "last_manual_dtek_trigger",
 )
@@ -114,9 +123,22 @@ def merge_worker_flags(local_state: dict[str, Any], remote_state: dict[str, Any]
     for key in WORKER_OWNED_KEYS:
         if key in remote_state:
             merged[key] = copy.deepcopy(remote_state[key])
+    remote_eco_ctrl = (remote_state.get("ecoflow") or {}).get("auto_ctrl")
+    if isinstance(remote_eco_ctrl, dict):
+        local_eco_ctrl = merged.setdefault("ecoflow", {}).setdefault("auto_ctrl", {})
+        if "night_ac_off" in remote_eco_ctrl:
+            local_eco_ctrl["night_ac_off"] = bool(remote_eco_ctrl["night_ac_off"])
+            if not local_eco_ctrl["night_ac_off"]:
+                local_eco_ctrl["night_ac_auto_off"] = False
+                local_eco_ctrl["night_ac_applied_date"] = None
     remote_ouk = remote_state.get("oukitel")
     if isinstance(remote_ouk, dict):
         local_ouk = merged.setdefault("oukitel", {})
+        if "night_ac_off" in remote_ouk:
+            local_ouk["night_ac_off"] = bool(remote_ouk["night_ac_off"])
+            if not local_ouk["night_ac_off"]:
+                local_ouk["night_ac_auto_off"] = False
+                local_ouk["night_ac_applied_date"] = None
         remote_tok = remote_ouk.get("token")
         remote_exp = remote_ouk.get("token_expires_at")
         local_exp = local_ouk.get("token_expires_at")

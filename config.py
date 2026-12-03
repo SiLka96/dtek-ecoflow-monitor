@@ -45,6 +45,7 @@ class Config:
     oukitel_password: str = ""
     oukitel_region: str = ""
     oukitel_auto_control: bool = False
+    auto_chat_title: bool = True
 
     @property
     def ecoflow_active(self) -> bool:
@@ -106,6 +107,7 @@ def load_config() -> Config:
         oukitel_password=os.getenv("OUKITEL_PASSWORD", "").strip(),
         oukitel_region=os.getenv("OUKITEL_REGION", "").strip(),
         oukitel_auto_control=_env_bool("OUKITEL_AUTO_CONTROL", False),
+        auto_chat_title=_env_bool("AUTO_CHAT_TITLE", True),
     )
 
 

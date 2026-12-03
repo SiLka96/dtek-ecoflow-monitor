@@ -116,40 +116,44 @@ def compute_schedule_diff(
     return lines
 
 
+def _format_voltage_suffix(include_voltage: bool, vol: float | None, freq: float | None) -> str:
+    if not include_voltage or vol is None:
+        return ""
+    if freq is not None:
+        return f" · {vol:.0f} В ({freq:.1f} Гц)"
+    return f" · {vol:.0f} В"
+
+
 def format_ecoflow_line(eco: dict[str, Any] | None, include_voltage: bool = False) -> str:
     if not eco:
         return ""
     gs = eco.get("grid_status")
     if gs == "offline":
-        return "🔋 <b>EcoFlow:</b> нет связи с облаком"
+        return "📡 <b>EcoFlow:</b> нет связи с облаком"
 
     soc = eco.get("soc")
     soc_str = f"{soc}%" if soc is not None else "?%"
     w_in = eco.get("watts_in")
     w_out = eco.get("watts_out")
     rem = eco.get("remain_minutes")
-    vol = eco.get("ac_in_vol_v")
-    freq = eco.get("ac_in_freq_hz")
+    vol_str = _format_voltage_suffix(include_voltage, eco.get("ac_in_vol_v"), eco.get("ac_in_freq_hz"))
+    ac_on = eco.get("ac_enabled")
 
-    parts = [f"🔋 <b>EcoFlow:</b> {soc_str}"]
     if gs == "off":
-        if w_out is not None:
-            parts.append(f"нагрузка {w_out} Вт")
-        if rem is not None:
-            parts.append(f"хватит ~{format_duration_minutes(rem)}")
+        tail = f" · хватит ~{format_duration_minutes(rem)}" if rem is not None else ""
+        head = f"🔋 <b>EcoFlow:</b> <b>{soc_str}</b> (от батареи{tail})"
     else:
-        if w_in is not None and w_in > 5:
-            parts.append(f"зарядка {w_in} Вт")
-        if w_out is not None:
-            parts.append(f"нагрузка {w_out} Вт")
-        if include_voltage and vol is not None:
-            v_str = f"{vol:.0f} В"
-            if freq is not None:
-                v_str += f" ({freq:.1f} Гц)"
-            parts.append(v_str)
-        if rem is not None and (w_in or 0) > 5:
-            parts.append(f"до цели ~{format_duration_minutes(rem)}")
-    return " · ".join(parts)
+        head = f"🔋 <b>EcoFlow:</b> <b>{soc_str}</b> (от сети{vol_str})"
+
+    details: list[str] = []
+    if gs != "off" and w_in is not None and w_in > 5:
+        rem_chg = f" (~{format_duration_minutes(rem)})" if rem is not None else ""
+        details.append(f"📥 зарядка {w_in} Вт{rem_chg}")
+    if w_out is not None:
+        details.append(f"📤 нагрузка {w_out} Вт")
+    if ac_on is not None:
+        details.append("220В: ВКЛ" if int(ac_on) == 1 else "220В: ВЫКЛ")
+    return f"{head}\n└ {' · '.join(details)}" if details else head
 
 
 def format_oukitel_line(ouk: dict[str, Any] | None, include_voltage: bool = False) -> str:
@@ -157,47 +161,40 @@ def format_oukitel_line(ouk: dict[str, Any] | None, include_voltage: bool = Fals
         return ""
     gs = ouk.get("grid_status")
     if gs == "offline":
-        return "🔋 <b>OUKITEL:</b> нет связи с облаком"
+        return "📡 <b>OUKITEL:</b> нет связи с облаком"
 
     soc = ouk.get("soc")
     soc_str = f"{soc}%" if soc is not None else "?%"
     w_in = ouk.get("watts_in")
     w_out = ouk.get("watts_out")
     rem = ouk.get("remain_minutes")
-    vol = ouk.get("ac_in_vol_v")
-    freq = ouk.get("ac_in_freq_hz")
+    vol_str = _format_voltage_suffix(include_voltage, ouk.get("ac_in_vol_v"), ouk.get("ac_in_freq_hz"))
     ac_on = ouk.get("ac_enabled")
     dc_on = ouk.get("dc_enabled")
     chg_lim = ouk.get("ac_chg_limit")
 
-    parts = [f"🔋 <b>OUKITEL:</b> {soc_str}"]
     if gs == "off":
-        parts.append("от батареи")
-        if w_out is not None:
-            parts.append(f"нагрузка {w_out} Вт")
-        if rem is not None:
-            parts.append(f"хватит ~{format_duration_minutes(rem)}")
+        tail = f" · хватит ~{format_duration_minutes(rem)}" if rem is not None else ""
+        head = f"🔋 <b>OUKITEL:</b> <b>{soc_str}</b> (от батареи{tail})"
+    elif gs == "unknown":
+        head = f"🔋 <b>OUKITEL:</b> <b>{soc_str}</b> (ожидание · 0 Вт)"
     else:
-        if include_voltage and vol is not None:
-            v_str = f"{vol:.0f} В"
-            if freq is not None:
-                v_str += f" ({freq:.1f} Гц)"
-            parts.append(v_str)
-        else:
-            parts.append("от сети")
-        if w_in is not None and w_in > 5:
-            parts.append(f"вход {w_in} Вт")
-        if w_out is not None:
-            parts.append(f"нагрузка {w_out} Вт")
-        if rem is not None and (w_in or 0) > 5:
-            parts.append(f"до цели ~{format_duration_minutes(rem)}")
+        head = f"🔋 <b>OUKITEL:</b> <b>{soc_str}</b> (от сети{vol_str})"
+
+    details: list[str] = []
+    if gs == "on" and w_in is not None and w_in > 5:
+        rem_chg = f" (~{format_duration_minutes(rem)})" if rem is not None else ""
+        details.append(f"📥 вход {w_in} Вт{rem_chg}")
+    if w_out is not None and (gs != "unknown" or w_out > 0):
+        details.append(f"📤 нагрузка {w_out} Вт")
     if ac_on is not None:
-        parts.append("розетки 220В: ВКЛ" if int(ac_on) == 1 else "розетки 220В: ВЫКЛ")
+        details.append("220В: ВКЛ" if int(ac_on) == 1 else "220В: ВЫКЛ")
     if dc_on is not None:
-        parts.append("USB/12В: ВКЛ" if int(dc_on) == 1 else "USB/12В: ВЫКЛ")
+        details.append("USB/12В: ВКЛ" if int(dc_on) == 1 else "USB/12В: ВЫКЛ")
     if chg_lim is not None:
-        parts.append(f"заряд {int(chg_lim)}%")
-    return " · ".join(parts)
+        lim_i = int(chg_lim)
+        details.append("заряд: ⏸ 0% (до 23:00)" if lim_i == 0 else f"заряд: {lim_i}%")
+    return f"{head}\n└ {' · '.join(details)}" if details else head
 
 
 def _pick_primary_station(eco: dict[str, Any] | None, ouk: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -288,6 +285,7 @@ def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -
         ouk_ac = ouk_st.get("ac_enabled")
         ouk_dc = ouk_st.get("dc_enabled")
         ouk_lim = ouk_st.get("ac_chg_limit")
+        ouk_night = bool(ouk_st.get("night_ac_off"))
         rows.append([{"text": _port_toggle_label("Розетки Oukitel", ouk_ac), "callback_data": "cb:ouk_ac_ask"}])
         rows.append([{"text": _port_toggle_label("USB / 12В Oukitel", ouk_dc), "callback_data": "cb:ouk_dc_ask"}])
         rows.append([
@@ -295,16 +293,33 @@ def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -
             {"text": ("✓ " if ouk_lim == 60 else "") + "⚖️ Заряд 60%", "callback_data": "cb:ouk_chg_60"},
             {"text": ("✓ " if ouk_lim == 100 else "") + "⚡ Заряд 100%", "callback_data": "cb:ouk_chg_100"},
         ])
+        rows.append([{
+            "text": "✅ Ночь Oukitel (220В выкл 00–09): ВКЛ" if ouk_night else "🌙 Ночь Oukitel (220В выкл 00–09): ВЫКЛ",
+            "callback_data": "cb:ouk_night_ac",
+        }])
     if cfg.ecoflow_active:
         eco_st = st.get("ecoflow") if isinstance(st.get("ecoflow"), dict) else {}
-        eco_ac = (eco_st.get("auto_ctrl") or {}).get("ac_enabled")
+        eco_ctrl = eco_st.get("auto_ctrl") if isinstance(eco_st.get("auto_ctrl"), dict) else {}
+        eco_ac = eco_ctrl.get("ac_enabled")
+        eco_night = bool(eco_ctrl.get("night_ac_off"))
         rows.append([
             {"text": "⚡ EcoFlow: Быстро 800Вт", "callback_data": "cb:ef_turbo"},
             {"text": "🌙 EcoFlow: Тихо 250Вт", "callback_data": "cb:ef_quiet"},
         ])
         rows.append([{"text": _port_toggle_label("Розетки EcoFlow", eco_ac), "callback_data": "cb:ef_ac_ask"}])
+        rows.append([{
+            "text": "✅ Ночь EcoFlow (220В выкл 00–09): ВКЛ" if eco_night else "🌙 Ночь EcoFlow (220В выкл 00–09): ВЫКЛ",
+            "callback_data": "cb:ef_night_ac",
+        }])
     if cfg.has_auto_control:
+        eco_mode = bool(st.get("economy_mode"))
         paused = bool(st.get("auto_control_paused"))
+        rows.append([
+            {
+                "text": "✅ Экономия (заряд 23–06): ВКЛ" if eco_mode else "💸 Экономия (заряд 23–06): ВЫКЛ",
+                "callback_data": "cb:toggle_economy",
+            }
+        ])
         rows.append([
             {
                 "text": "⏸ Авто-режим: НА ПАУЗЕ" if paused else "🤖 Авто-режим: ВКЛ",
@@ -320,6 +335,19 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
     lines: list[str] = []
     if state.get("auto_control_paused"):
         lines.append("⏸ <b>Авто-режим на паузе</b>")
+    if state.get("economy_mode"):
+        in_night = now_kyiv.hour >= 23 or now_kyiv.hour < 6
+        phase = "ночной тариф, заряд разрешён" if in_night else "днём пауза (дозаряд &lt;60% перед откл.)"
+        lines.append(f"💸 <b>Экономия (23:00–06:00):</b> {phase}")
+
+    night_stations: list[str] = []
+    if (state.get("oukitel") or {}).get("night_ac_off"):
+        night_stations.append("Oukitel")
+    if ((state.get("ecoflow") or {}).get("auto_ctrl") or {}).get("night_ac_off"):
+        night_stations.append("EcoFlow")
+    if night_stations:
+        lines.append(f"🌙 <b>Ночь 220В (00:00–09:00):</b> {', '.join(night_stations)}")
+
     override = state.get("manual_override")
     if isinstance(override, dict) and override.get("expires_at") is not None:
         try:
@@ -328,7 +356,7 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
                 until_str = datetime.fromtimestamp(exp_ts, KYIV_TZ).strftime("%H:%M")
                 watts = override.get("watts")
                 pct = override.get("pct")
-                suffix = f" ({watts} Вт)" if watts else (f" ({pct}%)" if pct else "")
+                suffix = f" ({watts} Вт)" if watts else (f" ({pct}%)" if pct is not None else "")
                 lines.append(f"🖐 <b>Ручная зарядка до {until_str}</b>{suffix}")
         except (TypeError, ValueError):
             pass
@@ -402,7 +430,7 @@ def determine_chat_title(
     dtek_status = (dtek or {}).get("status", "dtek_unavailable")
     primary = _pick_primary_station(eco, ouk)
 
-    if mode == "HYBRID" and primary:
+    if mode == "HYBRID" and primary and primary.get("grid_status") in ("on", "off", "offline"):
         gs = primary.get("grid_status")
         soc = primary.get("soc")
         if eco and ouk and not (eco.get("grid_status") == "offline" and ouk.get("grid_status") == "offline"):
@@ -446,12 +474,15 @@ def build_pre_outage_warning(
 ) -> str:
     hrs = calculate_hours_off(dtek.get("schedule_today"))
     lines = [
-        "⚠️ <b>Через ~30 мин запланировано отключение света</b>",
-        f"🕒 Слот: <b>{slot['start']} – {slot['end']}</b> (включение ориентировочно в {slot['end']})",
+        "⚠️ <b>Скоро плановое отключение (~30 мин)</b>",
+        f"🕒 Слот: <b>{slot['start']} – {slot['end']}</b> (свет вернётся ~{slot['end']})",
     ]
     if dtek.get("schedule_today"):
-        lines.append(f"📅 График на сегодня: {format_slots(dtek['schedule_today'])} ({hrs:.1f} ч)")
-    lines.extend(_format_station_lines(eco, ouk))
+        lines.append(f"📅 <b>Сегодня:</b> {format_slots(dtek['schedule_today'])} ({hrs:.1f} ч)")
+    st_lines = _format_station_lines(eco, ouk)
+    if st_lines:
+        lines.append("")
+        lines.extend(st_lines)
     return "\n".join(lines)
 
 
@@ -463,11 +494,14 @@ def build_outage_canceled_message(
 ) -> str:
     hrs = calculate_hours_off(dtek.get("schedule_today"))
     lines = [
-        f"✅ <b>Запланированное отключение в {slot['start']} отменено</b>",
-        "💡 По данным ДТЭК свет остаётся.",
-        f"📅 График на сегодня: {format_slots(dtek.get('schedule_today'))} ({hrs:.1f} ч)",
+        f"✅ <b>Отключение в {slot['start']} отменено</b>",
+        "💡 По данным ДТЭК отключения не будет.",
+        f"📅 <b>Сегодня:</b> {format_slots(dtek.get('schedule_today'))} ({hrs:.1f} ч)",
     ]
-    lines.extend(_format_station_lines(eco, ouk))
+    st_lines = _format_station_lines(eco, ouk)
+    if st_lines:
+        lines.append("")
+        lines.extend(st_lines)
     return "\n".join(lines)
 
 
@@ -476,9 +510,12 @@ def build_grid_off_message(
     eco: dict[str, Any] | None,
     ouk: dict[str, Any] | None = None,
 ) -> str:
-    lines = ["🔴 <b>Свет пропал</b>"]
+    lines = ["🔴 <b>Свет пропал</b>", ""]
     lines.extend(format_dtek_block(dtek, include_schedule=True))
-    lines.extend(_format_station_lines(eco, ouk))
+    st_lines = _format_station_lines(eco, ouk)
+    if st_lines:
+        lines.append("")
+        lines.extend(st_lines)
     return "\n".join(lines)
 
 
@@ -490,11 +527,14 @@ def build_grid_on_message(
 ) -> str:
     lines = ["🟢 <b>Свет появился</b>"]
     if duration_minutes is not None:
-        lines.append(f"⏱ Отключение длилось: <b>{format_duration_minutes(duration_minutes)}</b>")
-    lines.extend(_format_station_lines(eco, ouk))
+        lines.append(f"⏱ Света не было: <b>{format_duration_minutes(duration_minutes)}</b>")
+    st_lines = _format_station_lines(eco, ouk)
+    if st_lines:
+        lines.append("")
+        lines.extend(st_lines)
     if dtek and dtek.get("schedule_today"):
         hrs = calculate_hours_off(dtek["schedule_today"])
-        lines.append(f"📅 <b>График сегодня:</b> {format_slots(dtek['schedule_today'])} ({hrs:.1f} ч)")
+        lines.extend(["", f"📅 <b>Сегодня:</b> {format_slots(dtek['schedule_today'])} ({hrs:.1f} ч)"])
     return "\n".join(lines)
 
 
@@ -506,16 +546,16 @@ def build_low_soc_message(
     soc = station.get("soc", "?")
     min_dsg = station.get("min_dsg_soc", 20)
     header = (
-        f"🚨 <b>Критический заряд {station_name}: {soc}%</b>"
+        f"🚨 <b>Критический заряд {station_name} — {soc}%</b>"
         if critical
-        else f"🟡 <b>Низкий заряд {station_name}: {soc}%</b>"
+        else f"🟡 <b>Низкий заряд {station_name} — {soc}%</b>"
     )
     lines = [header]
     if station_name == "EcoFlow" or "min_dsg_soc" in station:
-        lines.append(f"⚙️ Нижний порог разряда: {min_dsg}%")
+        lines.append(f"⚙️ Защитный порог разряда: {min_dsg}%")
     line = format_oukitel_line(station) if station_name == "OUKITEL" else format_ecoflow_line(station)
     if line:
-        lines.append(line)
+        lines.extend(["", line])
     return "\n".join(lines)
 
 
@@ -570,14 +610,14 @@ def build_dtek_change_message(
     else:
         header = "📅 <b>ДТЭК: обновился график отключений</b>"
 
-    lines = [header]
+    lines = [header, ""]
     lines.extend(format_dtek_block(dtek, include_schedule=True))
 
     new_today_slots = dtek.get("schedule_today") or []
     if old_today_slots is not None and old_today_slots != new_today_slots:
         diff_lines = compute_schedule_diff(old_today_slots, new_today_slots)
         if diff_lines:
-            lines.extend(diff_lines)
+            lines.extend(["", *diff_lines])
         old_hrs = calculate_hours_off(old_today_slots)
         new_hrs = calculate_hours_off(new_today_slots)
         if old_hrs != new_hrs:
@@ -585,7 +625,10 @@ def build_dtek_change_message(
         else:
             lines.append(f"⏱ <b>Всего без света сегодня:</b> {new_hrs:.1f} ч")
 
-    lines.extend(_format_station_lines(eco, ouk))
+    st_lines = _format_station_lines(eco, ouk)
+    if st_lines:
+        lines.append("")
+        lines.extend(st_lines)
     return "\n".join(lines)
 
 
@@ -595,7 +638,8 @@ def build_tomorrow_schedule_message(dtek: dict[str, Any]) -> str:
     queue_ru = translate_dtek_text(dtek.get("queue"))
     queue_str = f" ({queue_ru})" if queue_ru else ""
     return "\n".join([
-        f"🗓 <b>Опубликован график на завтра{queue_str}</b>",
+        f"🗓 <b>График на завтра{queue_str}</b>",
+        "",
         f"📅 <b>Слоты:</b> {format_slots(slots)}",
         f"⏱ <b>Всего без света завтра:</b> {hrs:.1f} ч",
     ])
@@ -690,74 +734,22 @@ def _safe_delete_telegram_message(cfg: Config, message_id: int | None) -> bool:
         return False
 
 
-def _send_silent_beacon(cfg: Config) -> int | None:
-    if not cfg.telegram_bot_token or not cfg.telegram_chat_id:
-        return None
-    url = f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage"
-    try:
-        resp = requests.post(
-            url,
-            json={"chat_id": cfg.telegram_chat_id, "text": ".", "disable_notification": True},
-            timeout=10,
-        )
-        data = resp.json() if getattr(resp, "content", None) else {}
-        if isinstance(data, dict) and data.get("ok"):
-            mid = (data.get("result") or {}).get("message_id")
-            return int(mid) if mid is not None else None
-    except Exception as exc:
-        print(f"WARN: beacon sendMessage error: {redact_text(str(exc), cfg)}")
-    return None
-
-
 def run_with_service_cleanup(cfg: Config, actions: list[dict[str, Any]]) -> dict[str, Any]:
-    """Wrap profile/pin API actions with silent '.' beacons to delete Telegram service notices."""
+    """Execute profile/pin actions directly without sending noisy '.' beacons to notification trays."""
     if not actions:
         return {"ran": False, "expected_count": 0, "deleted": []}
 
-    m1: int | None = None
-    m2: int | None = None
     expected_count = 0
-    had_photo_success = False
-    deleted: list[int] = []
-
-    try:
-        m1 = _send_silent_beacon(cfg)
-        for act in actions:
-            ok = bool(act["run"]())
-            if ok:
-                expected_count += 1
-                if act.get("type") == "setChatPhoto" or act.get("is_photo"):
-                    had_photo_success = True
-
-        if had_photo_success:
-            time.sleep(0.4)
-
-        if m1 is not None:
-            m2 = _send_silent_beacon(cfg)
-    finally:
-        to_delete: list[int] = []
-        if m1 is not None and m2 is not None and m2 > m1:
-            gap = m2 - m1 - 1
-            if gap <= expected_count:
-                to_delete = list(range(m1, m2 + 1))
-            else:
-                to_delete = [m1, m2]
-        else:
-            if m1 is not None:
-                to_delete.append(m1)
-            if m2 is not None:
-                to_delete.append(m2)
-
-        for mid in to_delete:
-            if _safe_delete_telegram_message(cfg, mid):
-                deleted.append(mid)
+    for act in actions:
+        if bool(act["run"]()):
+            expected_count += 1
 
     return {
         "ran": True,
         "expected_count": expected_count,
-        "m1": m1,
-        "m2": m2,
-        "deleted": deleted,
+        "m1": None,
+        "m2": None,
+        "deleted": [],
     }
 
 
@@ -972,16 +964,19 @@ def sync_dashboard_and_title(
     voltage_anomaly: bool = False,
     ouk: dict[str, Any] | None = None,
 ) -> tuple[int | None, str, str]:
-    """Group pinChatMessage and setChatTitle (when needed) inside one beacon cleanup wrapper."""
+    """Update pinned dashboard in-place cleanly; only touch chat title if AUTO_CHAT_TITLE=true."""
     new_pinned_id, dash_note, pin_act = _try_edit_or_send_dashboard(
         cfg,
         state.get("pinned_message_id"),
         dashboard_html,
         reply_markup=reply_markup,
     )
-    title_note, title_act = _prepare_chat_title_action(
-        cfg, state, mode, dtek, eco, voltage_anomaly, ouk=ouk
-    )
+    if getattr(cfg, "auto_chat_title", False):
+        title_note, title_act = _prepare_chat_title_action(
+            cfg, state, mode, dtek, eco, voltage_anomaly, ouk=ouk
+        )
+    else:
+        title_note, title_act = "disabled", None
     actions = [a for a in (pin_act, title_act) if a is not None]
     if actions:
         run_with_service_cleanup(cfg, actions)

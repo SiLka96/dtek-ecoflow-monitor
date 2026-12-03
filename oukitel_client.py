@@ -284,13 +284,24 @@ def parse_oukitel_telemetry(
 
     rem_chg = _valid_min(metrics.get("remain_charging_time"))
     rem_dsg = _valid_min(metrics.get("remain_time"))
+    is_discharging = (not has_grid) and (
+        (total_out is not None and total_out > 2.0) or (rem_dsg is not None)
+    )
+    if has_grid:
+        grid_status = "on"
+    elif is_discharging:
+        grid_status = "off"
+    else:
+        # Idle 0W in / 0W out: OUKITEL P-series has no AC input voltmeter at 98-100% standby.
+        grid_status = "unknown"
+
     remain_minutes = rem_chg if has_grid else rem_dsg
 
     temp_f = _to_float(metrics.get("temp"))
     chg_lim_f = _to_float(metrics.get("ac_charging_limit"))
 
     return {
-        "grid_status": "on" if has_grid else "off",
+        "grid_status": grid_status,
         "soc": int(round(soc)) if soc is not None else None,
         "ac_enabled": ac_enabled,
         "dc_enabled": dc_enabled,
@@ -601,13 +612,30 @@ class OukitelClient:
         )
 
     def set_ac_charging_limit(self, limit_pct: int, retry_on_auth: bool = True) -> dict[str, Any]:
-        """Set OUKITEL AC charging speed (1..100%) via ac_charging_limit TSL property."""
-        clamped = max(1, min(100, int(limit_pct)))
+        """Set OUKITEL AC charging speed (0..100%) via ac_charging_limit TSL property."""
+        clamped = max(0, min(100, int(limit_pct)))
         return self._send_control(
             lambda _pk, _pn: [{"ac_charging_limit": clamped}],
             lambda: {"ac_chg_limit": clamped},
             retry_on_auth=retry_on_auth,
         )
+
+
+def _is_economy_emergency(state: dict[str, Any] | None, now_ts: float | None = None) -> bool:
+    if not isinstance(state, dict):
+        return False
+    dtek = state.get("dtek_cache") or {}
+    if dtek.get("status") == "emergency":
+        return True
+    tg_ts = state.get("last_tg_emergency_ts")
+    if tg_ts is not None:
+        try:
+            cur_ts = time.time() if now_ts is None else float(now_ts)
+            if cur_ts - float(tg_ts) <= 3 * 3600:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
 
 
 def apply_oukitel_actions(
@@ -619,55 +647,113 @@ def apply_oukitel_actions(
     state: dict[str, Any] | None = None,
     now_ts: float | None = None,
 ) -> list[str]:
-    """Apply OUKITEL auto-charging rules respecting pause and manual_override."""
+    """Apply OUKITEL night AC-off (00-09), economy (23-06), and auto-charging rules."""
     if not cfg.oukitel_active or not cfg.oukitel_auto_control:
         return []
-    if not ouk or not ouk.get("api_ok") or ouk.get("grid_status") != "on":
+    if not ouk or not ouk.get("api_ok") or ouk.get("grid_status") == "offline":
         return []
+    if isinstance(state, dict) and state.get("auto_control_paused"):
+        return []
+
+    notes: list[str] = []
+    client = OukitelClient(cfg, state)
+
+    # 1. Per-station Night 220V inverter OFF (00:00-08:59 Kyiv) with 09:00 auto-restore
+    is_night_ac_window = 0 <= now_kyiv.hour < 9
+    night_ac_off = bool(ouk_state.get("night_ac_off"))
+    today_str = now_kyiv.strftime("%Y-%m-%d")
+    current_ac = ouk.get("ac_enabled") if ouk.get("ac_enabled") is not None else ouk_state.get("ac_enabled")
+
+    if night_ac_off and is_night_ac_window:
+        if ouk_state.get("night_ac_applied_date") != today_str:
+            ouk_state["night_ac_applied_date"] = today_str
+            if current_ac == 1:
+                ac_res = client.set_ac_enabled(False)
+                if ac_res.get("ok"):
+                    ouk_state["ac_enabled"] = 0
+                    ouk_state["night_ac_auto_off"] = True
+                    notes.append("🌙 Oukitel: розетки 220В ВЫКЛ (ночной режим 00:00–09:00)")
+    elif ouk_state.get("night_ac_auto_off"):
+        ouk_state["night_ac_auto_off"] = False
+        ouk_state["night_ac_applied_date"] = None
+        if current_ac == 0:
+            ac_res = client.set_ac_enabled(True)
+            if ac_res.get("ok"):
+                ouk_state["ac_enabled"] = 1
+                notes.append("☀️ Oukitel: розетки 220В ВКЛ (окончание ночного режима 09:00)")
+
+    # 2. Charging control (skip if running on battery or manual override is active)
+    dtek_status = (state.get("dtek_cache") or {}).get("status") if isinstance(state, dict) else None
+    grid_allows_charge = ouk.get("grid_status") == "on" or (
+        ouk.get("grid_status") == "unknown" and dtek_status == "on"
+    )
+    if not grid_allows_charge:
+        return notes
+
     if isinstance(state, dict):
-        if state.get("auto_control_paused"):
-            return []
         override = state.get("manual_override")
         if isinstance(override, dict) and override.get("expires_at") is not None:
             try:
                 cur_ts = time.time() if now_ts is None else float(now_ts)
                 if float(override["expires_at"]) > cur_ts:
-                    return []
+                    return notes
             except (TypeError, ValueError):
                 pass
 
     soc = ouk.get("soc")
     if soc is None:
-        return []
+        return notes
 
     upcoming_min: list[float] = []
     for item in slots_with_dt or []:
         sdt = item.get("start_dt")
-        if sdt:
+        edt = item.get("end_dt")
+        if sdt and edt and sdt <= now_kyiv < edt:
+            upcoming_min.append(0.0)
+        elif sdt:
             delta = (sdt - now_kyiv).total_seconds() / 60.0
             if delta > 0:
                 upcoming_min.append(delta)
     next_min = min(upcoming_min) if upcoming_min else None
-    is_night = 0 <= now_kyiv.hour < 9
+    outage_soon = next_min is not None and next_min <= 90.0
 
-    if next_min is not None and next_min <= 90.0 and int(soc) < 85:
-        target_pct = 100
-        reason = "быстрая перед отключением"
-    elif is_night:
-        target_pct = 25
-        reason = "тихая ночная"
+    economy_mode = bool(isinstance(state, dict) and state.get("economy_mode"))
+    in_night_tariff = now_kyiv.hour >= 23 or now_kyiv.hour < 6
+    is_emergency = _is_economy_emergency(state, now_ts)
+
+    if economy_mode:
+        if in_night_tariff:
+            target_pct = 100 if (outage_soon and int(soc) < 85) else 60
+            reason = "экономия: ночной тариф 23:00–06:00"
+        elif int(soc) < 60 and (outage_soon or is_emergency):
+            target_pct = 100
+            reason = "экономия: дозаряд <60% перед отключением"
+        else:
+            target_pct = 0
+            reason = "экономия: заряд только 23:00–06:00"
     else:
-        target_pct = 60
-        reason = "обычный режим"
+        is_night = 0 <= now_kyiv.hour < 9
+        if next_min is not None and next_min <= 90.0 and int(soc) < 85:
+            target_pct = 100
+            reason = "быстрая перед отключением"
+        elif is_night:
+            target_pct = 25
+            reason = "тихая ночная"
+        else:
+            target_pct = 60
+            reason = "обычный режим"
 
     current_lim = ouk.get("ac_chg_limit")
     if current_lim is None:
         current_lim = ouk_state.get("ac_chg_limit")
     if current_lim == target_pct:
-        return []
+        return notes
 
-    res = OukitelClient(cfg, state).set_ac_charging_limit(target_pct)
+    res = client.set_ac_charging_limit(target_pct)
     if res.get("ok"):
         ouk_state["ac_chg_limit"] = target_pct
-        return [f"⚙️ Oukitel: скорость зарядки {target_pct}% ({reason})"]
-    return []
+        if target_pct == 0:
+            notes.append(f"💸 Oukitel: заряд на паузе 0% ({reason})")
+        else:
+            notes.append(f"⚙️ Oukitel: скорость зарядки {target_pct}% ({reason})")
+    return notes

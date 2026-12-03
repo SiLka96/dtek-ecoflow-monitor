@@ -1,3 +1,4 @@
+import json
 import pathlib
 import sys
 import unittest
@@ -11,6 +12,7 @@ from dtek_parser import calculate_hours_off, hours_dict_to_slots
 from dtek_tg_monitor import is_odesa_alert_post, parse_dtek_tg_posts
 from ecoflow_client import _hmac_sha256, _pick_numeric, flatten_params
 from ecoflow_controller import apply_ecoflow_actions, is_manual_override_active, plan_ecoflow_actions
+from main import should_notify_dtek_change
 from notifier import (
     build_dashboard_keyboard,
     build_pinned_dashboard,
@@ -180,8 +182,10 @@ class TestMonitor(unittest.TestCase):
             ecoflow_auto_control=True,
         )
         kb_eco = build_dashboard_keyboard(cfg_eco, {"auto_control_paused": True})
-        self.assertEqual(len(kb_eco["inline_keyboard"]), 4)
-        self.assertEqual(kb_eco["inline_keyboard"][3][0]["text"], "⏸ Авто-режим: НА ПАУЗЕ")
+        self.assertEqual(len(kb_eco["inline_keyboard"]), 6)
+        self.assertEqual(kb_eco["inline_keyboard"][3][0]["callback_data"], "cb:ef_night_ac")
+        self.assertEqual(kb_eco["inline_keyboard"][4][0]["callback_data"], "cb:toggle_economy")
+        self.assertEqual(kb_eco["inline_keyboard"][5][0]["text"], "⏸ Авто-режим: НА ПАУЗЕ")
 
         # Dashboard shows pause + manual override banner
         now = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
@@ -414,7 +418,7 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(parsed_bypass["dc_enabled"], 0)
         self.assertEqual(parsed_bypass["ac_enabled"], 1)
 
-        # Solar-only DC input (ac_input=0, dc_input=38, total_input_power=38) stays grid_status="off"
+        # Solar-only DC input with active output stays grid_status="off"; 0W/0W idle is "unknown"
         parsed_solar = parse_oukitel_telemetry(
             {
                 "deviceData": {},
@@ -423,11 +427,29 @@ class TestMonitor(unittest.TestCase):
                     {"resourceCode": "ac_input", "dataType": "INT", "resourceValce": "0"},
                     {"resourceCode": "dc_input", "dataType": "INT", "resourceValce": "38"},
                     {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "38"},
+                    {"resourceCode": "total_output_power", "dataType": "INT", "resourceValce": "25"},
                 ],
             },
             device_online=True,
         )
         self.assertEqual(parsed_solar["grid_status"], "off")
+
+        parsed_idle = parse_oukitel_telemetry(
+            {
+                "deviceData": {},
+                "customizeTslInfo": [
+                    {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "98"},
+                    {"resourceCode": "ac_input", "dataType": "INT", "resourceValce": "0"},
+                    {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "0"},
+                    {"resourceCode": "total_output_power", "dataType": "INT", "resourceValce": "0"},
+                    {"resourceCode": "remain_time", "dataType": "INT", "resourceValce": "5940"},
+                ],
+            },
+            device_online=True,
+        )
+        self.assertEqual(parsed_idle["grid_status"], "unknown")
+        idle_title, idle_key, _, _ = determine_chat_title("HYBRID", dtek, None, False, ouk=parsed_idle)
+        self.assertEqual((idle_title, idle_key), ("🟢 Свет (ДТЭК)", "on"))
 
         # String ac_switch ("false"/"0") when dataType is ENUM/TEXT must parse as 0 (OFF)
         parsed_str_off = parse_oukitel_telemetry(
@@ -567,86 +589,11 @@ class TestMonitor(unittest.TestCase):
             ecoflow_sn="",
         )
 
-        # 1. Empty actions -> zero API calls
-        with patch("notifier.requests.post") as mock_post:
-            res_empty = run_with_service_cleanup(cfg, [])
-        self.assertFalse(res_empty["ran"])
-        mock_post.assert_not_called()
-
-        # 2. Normal cleanup: m1=100, 1 action, m2=102 -> deletes 100, 101, 102
-        deleted_ids: list[int] = []
-        beacon_seq = [100, 102]
-
-        def fake_post_normal(url, json=None, timeout=10):
-            resp = MagicMock()
-            resp.ok = True
-            resp.status_code = 200
-            if url.endswith("/sendMessage"):
-                resp.json.return_value = {"ok": True, "result": {"message_id": beacon_seq.pop(0)}}
-            elif url.endswith("/deleteMessage"):
-                deleted_ids.append(int(json["message_id"]))
-                resp.json.return_value = {"ok": True, "result": True}
-            else:
-                resp.json.return_value = {"ok": True}
-            return resp
-
-        with patch("notifier.requests.post", side_effect=fake_post_normal):
-            res_norm = run_with_service_cleanup(cfg, [{"type": "setChatTitle", "run": lambda: True}])
-        self.assertEqual(deleted_ids, [100, 101, 102])
-        self.assertEqual(res_norm["deleted"], [100, 101, 102])
-
-        # 3. Human interference between beacons (m1=200, 1 action, m2=203 -> gap=2 > 1 -> delete ONLY 200 and 203)
-        deleted_human: list[int] = []
-        beacon_human = [200, 203]
-
-        def fake_post_human(url, json=None, timeout=10):
-            resp = MagicMock()
-            resp.ok = True
-            resp.status_code = 200
-            if url.endswith("/sendMessage"):
-                resp.json.return_value = {"ok": True, "result": {"message_id": beacon_human.pop(0)}}
-            elif url.endswith("/deleteMessage"):
-                mid = int(json["message_id"])
-                deleted_human.append(mid)
-                if mid == 203:
-                    resp.ok = False
-                    resp.json.return_value = {"ok": False, "description": "message to delete not found"}
-                else:
-                    resp.json.return_value = {"ok": True, "result": True}
-            return resp
-
-        with patch("notifier.requests.post", side_effect=fake_post_human):
-            res_human = run_with_service_cleanup(cfg, [{"type": "setChatTitle", "run": lambda: True}])
-        self.assertEqual(deleted_human, [200, 203])
-        self.assertEqual(res_human["deleted"], [200])
-
-        # 4. Action failure still cleans up m1 in finally
-        deleted_err: list[int] = []
-
-        def fake_post_err(url, json=None, timeout=10):
-            resp = MagicMock()
-            resp.ok = True
-            resp.status_code = 200
-            if url.endswith("/sendMessage"):
-                resp.json.return_value = {"ok": True, "result": {"message_id": 300}}
-            elif url.endswith("/deleteMessage"):
-                deleted_err.append(int(json["message_id"]))
-                resp.json.return_value = {"ok": True, "result": True}
-            return resp
-
-        def boom():
-            raise RuntimeError("boom")
-
-        with patch("notifier.requests.post", side_effect=fake_post_err):
-            with self.assertRaises(RuntimeError):
-                run_with_service_cleanup(cfg, [{"type": "setChatTitle", "run": boom}])
-        self.assertEqual(deleted_err, [300])
-
-        # 5. sync_dashboard_and_title groups pinChatMessage + setChatTitle into ONE beacon pair
+        # Zero '.' beacon spam + grouped dashboard/title update
         st = _merge_defaults({"pinned_message_id": None, "last_chat_title": None})
         calls_sync: list[str] = []
-        id_gen = iter([400, 401, 404])  # 400=dashboard msg, 401=beacon1, 404=beacon2
-        deleted_sync: list[int] = []
+        sent_texts: list[str] = []
+        id_gen = iter([400])
 
         def fake_sync_post(url, json=None, timeout=10):
             ep = url.rsplit("/", 1)[-1]
@@ -655,10 +602,8 @@ class TestMonitor(unittest.TestCase):
             resp.ok = True
             resp.status_code = 200
             if ep == "sendMessage":
+                sent_texts.append((json or {}).get("text", ""))
                 resp.json.return_value = {"ok": True, "result": {"message_id": next(id_gen)}}
-            elif ep == "deleteMessage":
-                deleted_sync.append(int(json["message_id"]))
-                resp.json.return_value = {"ok": True, "result": True}
             else:
                 resp.json.return_value = {"ok": True, "result": True}
             return resp
@@ -668,10 +613,10 @@ class TestMonitor(unittest.TestCase):
                 cfg, st, "DTEK_ONLY", {"status": "on"}, None, "<b>dash</b>"
             )
         self.assertEqual((pid, dnote, tnote), (400, "pinned_new", "updated"))
-        self.assertEqual(calls_sync.count("sendMessage"), 3)  # 1 dashboard + 2 beacons (not 4!)
-        self.assertEqual(deleted_sync, [401, 402, 403, 404])
+        self.assertEqual(sent_texts, ["<b>dash</b>"])
+        self.assertNotIn(".", sent_texts)
 
-        # Next run when title unchanged and pinned_message_id exists: editMessageText only, ZERO beacons
+        # Next run when title unchanged and pinned_message_id exists: editMessageText only
         calls_sync.clear()
         with patch("notifier.requests.post", side_effect=fake_sync_post):
             pid2, dnote2, tnote2 = sync_dashboard_and_title(
@@ -679,6 +624,184 @@ class TestMonitor(unittest.TestCase):
             )
         self.assertEqual((pid2, dnote2, tnote2), (400, "edited", "unchanged"))
         self.assertEqual(calls_sync, ["editMessageText"])
+
+    def test_night_ac_off_economy_mode_and_midnight_dtek_dedup(self) -> None:
+        # 1. Midnight DTEK rollover (Dec 2 -> Dec 3 matching schedule_tomorrow) must NOT emit change notice
+        cache_dec2 = {
+            "date_today": "2026-12-02",
+            "status": "on",
+            "schedule_today": [],
+            "schedule_tomorrow": [{"start": "11:00", "end": "15:00", "slot_id": "2026-12-03_11:00-15:00"}],
+        }
+        fresh_dec3 = {
+            "date_today": "2026-12-03",
+            "status": "on",
+            "schedule_today": [{"start": "11:00", "end": "15:00", "slot_id": "2026-12-03_11:00-15:00"}],
+            "schedule_tomorrow": [],
+        }
+        notify_mid, _ = should_notify_dtek_change("HYBRID", cache_dec2, fresh_dec3, "sig1", "sig2")
+        self.assertFalse(notify_mid)
+
+        # Same-day status flip on->planned without slot changes in HYBRID must NOT spam
+        fresh_planned = {
+            "date_today": "2026-12-03",
+            "status": "planned",
+            "reason_ua": "Стабілізаційне відключення",
+            "schedule_today": [{"start": "11:00", "end": "15:00"}],
+        }
+        notify_flip, _ = should_notify_dtek_change("HYBRID", fresh_dec3, fresh_planned, "sig2", "sig3")
+        self.assertFalse(notify_flip)
+
+        # Real slot addition same-day MUST notify
+        fresh_changed = {
+            "date_today": "2026-12-03",
+            "status": "on",
+            "schedule_today": [{"start": "11:00", "end": "15:00"}, {"start": "18:00", "end": "20:00"}],
+        }
+        notify_real, old_sl = should_notify_dtek_change("HYBRID", fresh_dec3, fresh_changed, "sig2", "sig4")
+        self.assertTrue(notify_real)
+        self.assertEqual(len(old_sl), 1)
+
+        # 2. EcoFlow Night AC-off (00:00-09:00) & Economy (23:00-06:00, daytime emergency <60%)
+        cfg_eco = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="ak",
+            ecoflow_secret_key="sk",
+            ecoflow_sn="SN1",
+            ecoflow_auto_control=True,
+        )
+        # Night AC off at 01:30 turns AC OFF, restores at 09:05
+        auto_st = {"night_ac_off": True, "ac_enabled": 1}
+        acts_night = plan_ecoflow_actions(
+            cfg_eco,
+            {"grid_status": "on", "soc": 80, "max_chg_soc": 85, "slow_chg_watts": 200, "ac_enabled": 1},
+            [],
+            datetime(2026, 12, 3, 1, 30, tzinfo=KYIV_TZ),
+            auto_st,
+            state={"economy_mode": True},
+        )
+        kinds_night = {a["kind"]: a["state_val"] for a in acts_night}
+        self.assertEqual(kinds_night["ac_enabled"], 0)
+        self.assertEqual(kinds_night["max_chg_soc"], 100)  # Economy 23-06 allows full charge
+
+        # Daytime Economy at 14:00 with SOC 75% pauses charging (maxChgSoc=30)
+        auto_st["night_ac_auto_off"] = True
+        acts_day_pause = plan_ecoflow_actions(
+            cfg_eco,
+            {"grid_status": "on", "soc": 75, "max_chg_soc": 100, "slow_chg_watts": 250, "ac_enabled": 0},
+            [],
+            datetime(2026, 12, 3, 14, 0, tzinfo=KYIV_TZ),
+            auto_st,
+            state={"economy_mode": True},
+        )
+        kinds_day = {a["kind"]: a["state_val"] for a in acts_day_pause}
+        self.assertEqual(kinds_day["ac_enabled"], 1)  # Auto-restored at 09:00+
+        self.assertEqual(kinds_day["max_chg_soc"], 30)
+
+        # Daytime Economy at 14:00 with SOC 50% < 60% & imminent outage -> emergency charge to 60% turbo
+        acts_day_emerg = plan_ecoflow_actions(
+            cfg_eco,
+            {"grid_status": "on", "soc": 50, "max_chg_soc": 30, "slow_chg_watts": 250, "ac_enabled": 1},
+            [{"start_dt": datetime(2026, 12, 3, 15, 0, tzinfo=KYIV_TZ), "end_dt": datetime(2026, 12, 3, 18, 0, tzinfo=KYIV_TZ)}],
+            datetime(2026, 12, 3, 14, 0, tzinfo=KYIV_TZ),
+            {"night_ac_off": False},
+            state={"economy_mode": True},
+        )
+        kinds_em = {a["kind"]: a["state_val"] for a in acts_day_emerg}
+        self.assertEqual(kinds_em["max_chg_soc"], 60)
+        self.assertEqual(kinds_em["ac_chg_watts"], 800)
+
+        # 3. OUKITEL Night AC-off (00-09) + Economy (23-06 with 0% daytime pause & <60% emergency)
+        cfg_ouk = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="",
+            ecoflow_secret_key="",
+            ecoflow_sn="",
+            oukitel_email="u@e.c",
+            oukitel_password="pw",
+            oukitel_region="EU",
+            oukitel_auto_control=True,
+        )
+        sent_ouk_ctrl: list[dict] = []
+
+        def fake_ouk_ctrl(method, url, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            if "userDeviceList" in url:
+                resp.json.return_value = {"code": 200, "data": {"list": [{"productKey": "p11uve", "deviceKey": "dk1", "onlineStatus": 1}]}}
+            elif "batchControlDevice" in url:
+                sent_ouk_ctrl.append(json.loads(kwargs["json"]["data"]))
+                resp.json.return_value = {"code": 200}
+            return resp
+
+        future_exp = int(datetime.now().timestamp()) + 3600
+        with patch("oukitel_client.requests.request", side_effect=fake_ouk_ctrl):
+            # Daytime Economy (SOC 80%): pauses AC charging to 0%
+            st_day = _merge_defaults({"economy_mode": True, "dtek_cache": {"status": "on"}, "oukitel": {"token": "tok", "token_expires_at": future_exp}})
+            ouk_s1 = {"ac_chg_limit": 60}
+            notes1 = apply_oukitel_actions(
+                cfg_ouk,
+                {"api_ok": True, "grid_status": "unknown", "soc": 80, "ac_chg_limit": 60, "ac_enabled": 1},
+                [],
+                datetime(2026, 12, 3, 13, 0, tzinfo=KYIV_TZ),
+                ouk_s1,
+                state=st_day,
+            )
+            self.assertEqual(sent_ouk_ctrl[-1], [{"ac_charging_limit": 0}])
+            self.assertTrue(any("0%" in n for n in notes1))
+
+            # Daytime Economy (SOC 45% < 60% + emergency DTEK): emergency charge 100%
+            st_em = _merge_defaults({"economy_mode": True, "dtek_cache": {"status": "emergency"}, "oukitel": {"token": "tok", "token_expires_at": future_exp}})
+            ouk_s2 = {"ac_chg_limit": 0}
+            notes2 = apply_oukitel_actions(
+                cfg_ouk,
+                {"api_ok": True, "grid_status": "on", "soc": 45, "ac_chg_limit": 0, "ac_enabled": 1},
+                [],
+                datetime(2026, 12, 3, 13, 0, tzinfo=KYIV_TZ),
+                ouk_s2,
+                state=st_em,
+            )
+            self.assertEqual(sent_ouk_ctrl[-1], [{"ac_charging_limit": 100}])
+            self.assertTrue(any("<60%" in n for n in notes2))
+
+            # Night AC-off at 02:00 while on battery -> turns AC OFF, then 09:10 restores AC ON
+            st_night = _merge_defaults({"oukitel": {"token": "tok", "token_expires_at": future_exp}})
+            ouk_s3 = {"night_ac_off": True, "ac_enabled": 1}
+            notes3 = apply_oukitel_actions(
+                cfg_ouk,
+                {"api_ok": True, "grid_status": "off", "soc": 80, "ac_enabled": 1},
+                [],
+                datetime(2026, 12, 3, 2, 0, tzinfo=KYIV_TZ),
+                ouk_s3,
+                state=st_night,
+            )
+            self.assertEqual(sent_ouk_ctrl[-1], [{"ac_switch": False}])
+            self.assertTrue(ouk_s3["night_ac_auto_off"])
+            self.assertTrue(any("00:00–09:00" in n for n in notes3))
+
+            notes4 = apply_oukitel_actions(
+                cfg_ouk,
+                {"api_ok": True, "grid_status": "on", "soc": 90, "ac_enabled": 0},
+                [],
+                datetime(2026, 12, 3, 9, 10, tzinfo=KYIV_TZ),
+                ouk_s3,
+                state=st_night,
+            )
+            self.assertIn([{"ac_switch": True}], sent_ouk_ctrl)
+            self.assertFalse(ouk_s3["night_ac_auto_off"])
+            self.assertTrue(any("09:00" in n for n in notes4))
 
 
 if __name__ == "__main__":
