@@ -1,0 +1,64 @@
+name: CI & Worker Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies & run unit tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -m unittest discover -s tests -v
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Cloudflare Worker unit tests & dry-run bundle check
+        working-directory: worker
+        run: |
+          npm install --no-audit --no-fund
+          npm test
+          npx wrangler deploy --dry-run
+
+  deploy-worker:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Deploy Cloudflare Worker (Zero-Touch when CLOUDFLARE_API_TOKEN is set)
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "ℹ️ Секрет CLOUDFLARE_API_TOKEN не задан — пропуск авто-деплоя Worker." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          npm install --no-audit --no-fund
+          npx wrangler deploy

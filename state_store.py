@@ -32,6 +32,14 @@ def default_state() -> dict[str, Any]:
         "last_tg_emergency_ts": None,
         "manual_override": None,
         "last_manual_dtek_trigger": None,
+        "stats": {
+            "date": None,
+            "outages_count": 0,
+            "outage_minutes": 0,
+            "yesterday_date": None,
+            "yesterday_count": 0,
+            "yesterday_minutes": 0,
+        },
         "ecoflow": {
             "grid_status": None,
             "offline_streak": 0,
@@ -39,12 +47,14 @@ def default_state() -> dict[str, Any]:
             "outage_started_ts": None,
             "warned_low_30": False,
             "warned_low_23": False,
+            "overheat_warned": False,
             "last_soc": None,
             "voltage_anomaly": False,
             "auto_ctrl": {
                 "ac_chg_watts": None,
                 "max_chg_soc": None,
                 "ac_enabled": None,
+                "ac_timer_off_at": None,
                 "night_ac_off": False,
                 "night_ac_auto_off": False,
                 "night_ac_applied_date": None,
@@ -59,10 +69,12 @@ def default_state() -> dict[str, Any]:
             "outage_started_ts": None,
             "warned_low_30": False,
             "warned_low_23": False,
+            "overheat_warned": False,
             "last_soc": None,
             "ac_enabled": None,
             "dc_enabled": None,
             "ac_chg_limit": None,
+            "ac_timer_off_at": None,
             "night_ac_off": False,
             "night_ac_auto_off": False,
             "night_ac_applied_date": None,
@@ -95,6 +107,12 @@ def _merge_defaults(loaded: dict[str, Any]) -> dict[str, Any]:
                     if ov is not None or ok not in merged_ouk:
                         merged_ouk[ok] = ov
                 base["oukitel"] = merged_ouk
+        elif k == "stats":
+            st_obj = loaded.get("stats")
+            if isinstance(st_obj, dict):
+                merged_st = copy.deepcopy(v)
+                merged_st.update(st_obj)
+                base["stats"] = merged_st
         elif k in loaded and loaded[k] is not None:
             base[k] = loaded[k]
     # Preserve any extra keys created by the Worker
@@ -126,6 +144,8 @@ def merge_worker_flags(local_state: dict[str, Any], remote_state: dict[str, Any]
     remote_eco_ctrl = (remote_state.get("ecoflow") or {}).get("auto_ctrl")
     if isinstance(remote_eco_ctrl, dict):
         local_eco_ctrl = merged.setdefault("ecoflow", {}).setdefault("auto_ctrl", {})
+        if "ac_timer_off_at" in remote_eco_ctrl:
+            local_eco_ctrl["ac_timer_off_at"] = remote_eco_ctrl["ac_timer_off_at"]
         if "night_ac_off" in remote_eco_ctrl:
             local_eco_ctrl["night_ac_off"] = bool(remote_eco_ctrl["night_ac_off"])
             if not local_eco_ctrl["night_ac_off"]:
@@ -134,6 +154,8 @@ def merge_worker_flags(local_state: dict[str, Any], remote_state: dict[str, Any]
     remote_ouk = remote_state.get("oukitel")
     if isinstance(remote_ouk, dict):
         local_ouk = merged.setdefault("oukitel", {})
+        if "ac_timer_off_at" in remote_ouk:
+            local_ouk["ac_timer_off_at"] = remote_ouk["ac_timer_off_at"]
         if "night_ac_off" in remote_ouk:
             local_ouk["night_ac_off"] = bool(remote_ouk["night_ac_off"])
             if not local_ouk["night_ac_off"]:

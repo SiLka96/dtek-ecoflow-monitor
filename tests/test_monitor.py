@@ -12,12 +12,16 @@ from dtek_parser import calculate_hours_off, hours_dict_to_slots
 from dtek_tg_monitor import is_odesa_alert_post, parse_dtek_tg_posts
 from ecoflow_client import _hmac_sha256, _pick_numeric, flatten_params
 from ecoflow_controller import apply_ecoflow_actions, is_manual_override_active, plan_ecoflow_actions
-from main import should_notify_dtek_change
+from main import _is_slot_boundary_due, _rollover_daily_stats, should_notify_dtek_change
 from notifier import (
     build_dashboard_keyboard,
+    build_overheat_message,
     build_pinned_dashboard,
+    build_pre_outage_keyboard,
+    build_pre_outage_warning,
     compute_schedule_diff,
     determine_chat_title,
+    format_dtek_countdown,
     is_quiet_hours,
     run_with_service_cleanup,
     sync_dashboard_and_title,
@@ -182,10 +186,11 @@ class TestMonitor(unittest.TestCase):
             ecoflow_auto_control=True,
         )
         kb_eco = build_dashboard_keyboard(cfg_eco, {"auto_control_paused": True})
-        self.assertEqual(len(kb_eco["inline_keyboard"]), 6)
-        self.assertEqual(kb_eco["inline_keyboard"][3][0]["callback_data"], "cb:ef_night_ac")
-        self.assertEqual(kb_eco["inline_keyboard"][4][0]["callback_data"], "cb:toggle_economy")
-        self.assertEqual(kb_eco["inline_keyboard"][5][0]["text"], "⏸ Авто-режим: НА ПАУЗЕ")
+        self.assertEqual(len(kb_eco["inline_keyboard"]), 7)
+        self.assertEqual(kb_eco["inline_keyboard"][3][0]["callback_data"], "cb:ef_ac_timer")
+        self.assertEqual(kb_eco["inline_keyboard"][4][0]["callback_data"], "cb:ef_night_ac")
+        self.assertEqual(kb_eco["inline_keyboard"][5][0]["callback_data"], "cb:toggle_economy")
+        self.assertEqual(kb_eco["inline_keyboard"][6][0]["text"], "⏸ Авто-режим: НА ПАУЗЕ")
 
         # Dashboard shows pause + manual override banner
         now = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
@@ -802,6 +807,102 @@ class TestMonitor(unittest.TestCase):
             self.assertIn([{"ac_switch": True}], sent_ouk_ctrl)
             self.assertFalse(ouk_s3["night_ac_auto_off"])
             self.assertTrue(any("09:00" in n for n in notes4))
+
+            # 4. 2h AC timer blocks night AC-off while active and turns AC OFF upon expiry
+            now_timer = datetime(2026, 12, 4, 1, 0, tzinfo=KYIV_TZ)
+            ouk_s4 = {"night_ac_off": True, "ac_enabled": 1, "ac_timer_off_at": now_timer.timestamp() + 3600}
+            sent_ouk_ctrl.clear()
+            notes_active = apply_oukitel_actions(
+                cfg_ouk,
+                {"api_ok": True, "grid_status": "off", "soc": 80, "ac_enabled": 1},
+                [],
+                now_timer,
+                ouk_s4,
+                state=st_night,
+                now_ts=now_timer.timestamp(),
+            )
+            self.assertEqual(sent_ouk_ctrl, [])
+            self.assertEqual(notes_active, [])
+
+            # Expired timer turns AC OFF
+            ouk_s4["ac_timer_off_at"] = now_timer.timestamp() - 10
+            notes_exp = apply_oukitel_actions(
+                cfg_ouk,
+                {"api_ok": True, "grid_status": "off", "soc": 80, "ac_enabled": 1},
+                [],
+                now_timer,
+                ouk_s4,
+                state=st_night,
+                now_ts=now_timer.timestamp(),
+            )
+            self.assertEqual(sent_ouk_ctrl[-1], [{"ac_switch": False}])
+            self.assertIsNone(ouk_s4["ac_timer_off_at"])
+            self.assertTrue(any("таймер" in n for n in notes_exp))
+
+            # 5. Overheat thermal throttle (>= 45°C) overrides manual_override and drops charge to 25%
+            st_hot = _merge_defaults({
+                "dtek_cache": {"status": "on"},
+                "manual_override": {"mode": "turbo", "pct": 100, "expires_at": now_timer.timestamp() + 3600},
+                "oukitel": {"token": "tok", "token_expires_at": future_exp},
+            })
+            ouk_hot_st = {"ac_chg_limit": 100}
+            notes_hot = apply_oukitel_actions(
+                cfg_ouk,
+                {"api_ok": True, "grid_status": "on", "soc": 50, "ac_chg_limit": 100, "temp_c": 48},
+                [],
+                datetime(2026, 12, 4, 12, 0, tzinfo=KYIV_TZ),
+                ouk_hot_st,
+                state=st_hot,
+                now_ts=now_timer.timestamp(),
+            )
+            self.assertEqual(sent_ouk_ctrl[-1], [{"ac_charging_limit": 25}])
+            self.assertTrue(any("48°C" in n for n in notes_hot))
+
+        # 6. Countdown, slot boundary, daily stats rollover, overheat & pre-outage checklist
+        dtek_cd = {
+            "date_today": "2026-12-03",
+            "schedule_today": [{"start": "11:00", "end": "15:00"}, {"start": "21:30", "end": "24:00"}],
+        }
+        cd_before = format_dtek_countdown(dtek_cd, datetime(2026, 12, 3, 10, 0, tzinfo=KYIV_TZ))
+        self.assertIn("До отключения по графику", cd_before)
+        self.assertIn("1 ч", cd_before)
+        cd_inside = format_dtek_countdown(dtek_cd, datetime(2026, 12, 3, 14, 15, tzinfo=KYIV_TZ))
+        self.assertIn("Включение по графику", cd_inside)
+        self.assertIn("45 мин", cd_inside)
+
+        # Boundary check triggers 5 min after 15:00 if last_dtek_ts was at 14:50, and skips if checked at 15:02
+        t_1450 = datetime(2026, 12, 3, 14, 50, tzinfo=KYIV_TZ).timestamp()
+        t_1502 = datetime(2026, 12, 3, 15, 2, tzinfo=KYIV_TZ).timestamp()
+        now_1505 = datetime(2026, 12, 3, 15, 5, tzinfo=KYIV_TZ)
+        self.assertTrue(_is_slot_boundary_due(dtek_cd, t_1450, now_1505))
+        self.assertFalse(_is_slot_boundary_due(dtek_cd, t_1502, now_1505))
+
+        # Stats rollover moves today -> yesterday
+        st_roll = {"stats": {"date": "2026-12-02", "outages_count": 2, "outage_minutes": 180}}
+        rolled = _rollover_daily_stats(st_roll, "2026-12-03")
+        self.assertEqual(rolled["date"], "2026-12-03")
+        self.assertEqual(rolled["outages_count"], 0)
+        self.assertEqual(rolled["yesterday_count"], 2)
+        self.assertEqual(rolled["yesterday_minutes"], 180)
+
+        warn_txt = build_pre_outage_warning(
+            {"start": "21:30", "end": "24:00"},
+            dtek_cd,
+            None,
+            ouk={"grid_status": "on", "soc": 55, "ac_enabled": 0, "ac_chg_limit": 25, "temp_c": 33},
+        )
+        self.assertIn("ниже 80%", warn_txt)
+        self.assertIn("выключены", warn_txt)
+        self.assertIn("33°C", warn_txt)
+        pre_kb = build_pre_outage_keyboard(
+            cfg_ouk,
+            None,
+            ouk={"grid_status": "on", "soc": 55, "ac_enabled": 0, "ac_chg_limit": 25},
+        )
+        pre_cbs = [b["callback_data"] for r in pre_kb["inline_keyboard"] for b in r]
+        self.assertIn("cb:ouk_chg_100", pre_cbs)
+        self.assertIn("cb:ouk_ac_ask", pre_cbs)
+        self.assertIn("49°C", build_overheat_message({"temp_c": 49, "grid_status": "on", "soc": 70}))
 
 
 if __name__ == "__main__":

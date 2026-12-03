@@ -117,11 +117,16 @@ def plan_ecoflow_actions(
         })
 
     # Rules 1 & 2: AC charging power (only relevant when grid 220V is present)
+    temp_c = eco.get("temp_c")
+    is_overheated = temp_c is not None and int(temp_c) >= 45
     if grid_status == "on" and soc is not None:
         target_watts: int | None = None
         watts_reason = ""
 
-        if economy_mode and not in_night_tariff and int(soc) < 60 and (outage_soon or is_emergency):
+        if is_overheated:
+            target_watts = cfg.ecoflow_night_watts
+            watts_reason = f"защита от перегрева {int(temp_c)}°C"
+        elif economy_mode and not in_night_tariff and int(soc) < 60 and (outage_soon or is_emergency):
             target_watts = cfg.ecoflow_turbo_watts
             watts_reason = "экономия: дозаряд <60% перед отключением"
         elif next_outage_min is not None and 0 < next_outage_min <= 90.0 and soc < 85:
@@ -156,6 +161,7 @@ def plan_ecoflow_actions(
                 "kind": "ac_chg_watts",
                 "state_key": "ac_chg_watts",
                 "state_val": target_watts,
+                "is_thermal_guard": is_overheated,
                 "payload": {
                     "id": random.randint(100000, 999999),
                     "version": "1.0",
@@ -171,10 +177,23 @@ def plan_ecoflow_actions(
                 "desc_ru": f"⚙️ EcoFlow: AC-зарядка {target_watts} Вт ({watts_reason})",
             })
 
-    # Rule 4: Survival mode + Per-station Night AC inverter OFF (00:00-09:00; DC remains untouched)
+    # Rule 4: Survival mode + 2h AC timer + Per-station Night AC inverter OFF (00:00-09:00; DC remains untouched)
     current_ac = eco.get("ac_enabled") if eco.get("ac_enabled") is not None else auto_state.get("ac_enabled")
     night_ac_off = bool(auto_state.get("night_ac_off"))
     today_str = now_kyiv.strftime("%Y-%m-%d")
+    cur_ts = float(now_ts) if now_ts is not None else time.time()
+    timer_off_at = auto_state.get("ac_timer_off_at")
+    ac_timer_expired = False
+    ac_timer_active = False
+    if timer_off_at is not None:
+        try:
+            if cur_ts >= float(timer_off_at):
+                ac_timer_expired = True
+            else:
+                ac_timer_active = True
+        except (TypeError, ValueError):
+            auto_state["ac_timer_off_at"] = None
+
     target_ac: int | None = None
     ac_reason = ""
     mark_night_auto_off = False
@@ -184,19 +203,24 @@ def plan_ecoflow_actions(
         if current_ac != 0:
             target_ac = 0
             ac_reason = "режим выживания роутера (DC работает)"
-    elif night_ac_off and is_night:
+    elif ac_timer_expired:
+        auto_state["ac_timer_off_at"] = None
+        if current_ac != 0:
+            target_ac = 0
+            ac_reason = "истёк таймер 2 ч"
+    elif not ac_timer_active and night_ac_off and is_night:
         if auto_state.get("night_ac_applied_date") != today_str:
             auto_state["night_ac_applied_date"] = today_str
             if current_ac != 0:
                 target_ac = 0
                 ac_reason = "ночной режим 00:00–09:00"
                 mark_night_auto_off = True
-    elif auto_state.get("night_ac_auto_off"):
+    elif not ac_timer_active and auto_state.get("night_ac_auto_off"):
         clear_night_auto_off = True
         if current_ac == 0:
             target_ac = 1
             ac_reason = "окончание ночного режима 09:00"
-    elif cfg.ecoflow_survival_ac_off and grid_status == "on" and current_ac == 0:
+    elif cfg.ecoflow_survival_ac_off and grid_status == "on" and current_ac == 0 and not ac_timer_active:
         target_ac = 1
         ac_reason = "восстановление AC-розеток при появлении сети"
 
@@ -262,7 +286,10 @@ def apply_ecoflow_actions(
 
     planned = plan_ecoflow_actions(cfg, eco, slots_with_dt, now_kyiv, auto_state, state=state, now_ts=now_ts)
     if is_manual_override_active(state, now_ts):
-        planned = [a for a in planned if a.get("kind") not in ("ac_chg_watts", "max_chg_soc")]
+        planned = [
+            a for a in planned
+            if a.get("is_thermal_guard") or a.get("kind") not in ("ac_chg_watts", "max_chg_soc")
+        ]
 
     applied_notes: list[str] = []
 

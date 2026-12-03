@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -229,6 +232,25 @@ def fetch_mirror_status(gpv_key: str | None) -> dict[str, Any] | None:
         return None
 
 
+def _ensure_playwright_chromium() -> None:
+    """Lazily install Playwright Chromium + OS deps in GitHub Actions only when DTEK scraping is needed."""
+    if os.getenv("GITHUB_ACTIONS") != "true":
+        return
+    marker = "/tmp/.pw_chromium_ready"
+    if os.path.exists(marker):
+        return
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"],
+            check=False,
+            timeout=180,
+        )
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write("ok")
+    except Exception:
+        pass
+
+
 def fetch_dtek_status(cfg: Config, fallback_gpv_key: str | None = None) -> dict[str, Any]:
     """
     Query live DTEK Odesa page via Playwright and return anonymized status + schedule.
@@ -236,6 +258,7 @@ def fetch_dtek_status(cfg: Config, fallback_gpv_key: str | None = None) -> dict[
     Never includes address/street/house in return dict or exceptions.
     """
     try:
+        _ensure_playwright_chromium()
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=True,

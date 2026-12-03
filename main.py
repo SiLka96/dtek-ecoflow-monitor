@@ -23,7 +23,9 @@ from notifier import (
     build_low_soc_message,
     build_offline_message,
     build_outage_canceled_message,
+    build_overheat_message,
     build_pinned_dashboard,
+    build_pre_outage_keyboard,
     build_pre_outage_warning,
     build_tg_channel_alert_message,
     build_tomorrow_schedule_message,
@@ -107,6 +109,50 @@ def _has_warned_slot_approaching(
     return False
 
 
+def _is_slot_boundary_due(
+    dtek_cache: dict[str, Any] | None,
+    last_dtek_ts: float | None,
+    now_kyiv: datetime,
+) -> bool:
+    """Trigger immediate DTEK refresh 0..15 min after any scheduled slot starts or ends."""
+    if not dtek_cache:
+        return False
+    for item in _collect_slots_with_dt(dtek_cache, now_kyiv):
+        for boundary_dt in (item.get("start_dt"), item.get("end_dt")):
+            if not boundary_dt:
+                continue
+            since_min = (now_kyiv - boundary_dt).total_seconds() / 60.0
+            if 0.0 <= since_min <= 15.0:
+                if last_dtek_ts is None or float(last_dtek_ts) < boundary_dt.timestamp():
+                    return True
+    return False
+
+
+def _rollover_daily_stats(state: dict[str, Any], today_str: str) -> dict[str, Any]:
+    stats = state.setdefault(
+        "stats",
+        {
+            "date": today_str,
+            "outages_count": 0,
+            "outage_minutes": 0,
+            "yesterday_date": None,
+            "yesterday_count": 0,
+            "yesterday_minutes": 0,
+        },
+    )
+    prev_date = stats.get("date")
+    if prev_date and prev_date != today_str:
+        stats["yesterday_date"] = prev_date
+        stats["yesterday_count"] = int(stats.get("outages_count") or 0)
+        stats["yesterday_minutes"] = int(stats.get("outage_minutes") or 0)
+        stats["date"] = today_str
+        stats["outages_count"] = 0
+        stats["outage_minutes"] = 0
+    elif not prev_date:
+        stats["date"] = today_str
+    return stats
+
+
 def _norm_slots(slots: list[dict[str, str]] | None) -> list[tuple[str, str]]:
     return [
         (str(s.get("start") or ""), str(s.get("end") or ""))
@@ -186,13 +232,36 @@ def main() -> int:
 
     now_ts = time.time()
     now_kyiv = datetime.now(KYIV_TZ)
+    today_kyiv_str = now_kyiv.strftime("%Y-%m-%d")
+    stats = _rollover_daily_stats(state, today_kyiv_str)
     notification_sent = False
 
-    def _notify(html_text: str, reply_to: int | None = None) -> int | None:
+    def _notify(
+        html_text: str,
+        reply_to: int | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> int | None:
         nonlocal notification_sent
-        msg_id = send_telegram_message(cfg, html_text, reply_to_message_id=reply_to)
+        msg_id = send_telegram_message(
+            cfg,
+            html_text,
+            reply_to_message_id=reply_to,
+            reply_markup=reply_markup,
+        )
         notification_sent = True
         return msg_id
+
+    def _check_overheat(st_data: dict[str, Any] | None, st_obj: dict[str, Any], name: str) -> None:
+        if not st_data or not st_data.get("api_ok") or st_data.get("grid_status") == "offline":
+            return
+        tc = st_data.get("temp_c")
+        if tc is None:
+            return
+        if int(tc) >= 45 and not st_obj.get("overheat_warned"):
+            _notify(build_overheat_message(st_data, station_name=name))
+            st_obj["overheat_warned"] = True
+        elif int(tc) <= 41 and st_obj.get("overheat_warned"):
+            st_obj["overheat_warned"] = False
 
     eco_data: dict[str, Any] | None = None
     eco_transition_to_off = False
@@ -263,6 +332,8 @@ def main() -> int:
                 elif soc <= min_dsg + 10 and not eco_state.get("warned_low_30"):
                     _notify(build_low_soc_message(eco_data, critical=False), reply_to=state.get("active_outage_message_id"))
                     eco_state["warned_low_30"] = True
+
+        _check_overheat(eco_data, eco_state, "EcoFlow")
 
     ouk_data: dict[str, Any] | None = None
     ouk_transition_to_off = False
@@ -343,6 +414,7 @@ def main() -> int:
                         reply_to=state.get("active_outage_message_id"),
                     )
                     ouk_state["warned_low_30"] = True
+            _check_overheat(ouk_data, ouk_state, "OUKITEL")
 
     # 2. Early monitor of official @dtek_ua Telegram channel
     new_tg_post_id, tg_alerts = check_dtek_telegram_channel(state.get("last_dtek_tg_post_id"))
@@ -364,6 +436,7 @@ def main() -> int:
         dtek_cache,
         now_kyiv,
     )
+    boundary_due = _is_slot_boundary_due(dtek_cache, last_dtek_ts, now_kyiv)
 
     need_dtek = bool(
         args.force_report
@@ -374,6 +447,7 @@ def main() -> int:
         or tg_alerts
         or cached_upcoming is not None
         or approaching_warned
+        or boundary_due
         or time_due
     )
 
@@ -453,7 +527,10 @@ def main() -> int:
                     and (mode == "DTEK_ONLY" or (primary_station is not None and primary_station.get("grid_status") != "off"))
                 )
                 if light_currently_on:
-                    msg_id = _notify(build_pre_outage_warning(upcoming_fresh, dtek_fresh, eco_data, ouk=ouk_data))
+                    msg_id = _notify(
+                        build_pre_outage_warning(upcoming_fresh, dtek_fresh, eco_data, ouk=ouk_data),
+                        reply_markup=build_pre_outage_keyboard(cfg, eco_data, ouk_data),
+                    )
                     if state.get("active_outage_message_id") is None and msg_id is not None:
                         state["active_outage_message_id"] = msg_id
                     warned_ids.append(upcoming_fresh["slot_id"])
@@ -494,6 +571,19 @@ def main() -> int:
             state["dtek_cache"] = dtek_fresh
             dtek_cache = dtek_fresh
 
+    # Heal OUKITEL idle ("unknown") baseline & stale active_outage_message_id when DTEK confirms light is ON
+    curr_dtek_st = (dtek_cache or {}).get("status")
+    if ouk_data and ouk_data.get("grid_status") == "unknown" and curr_dtek_st == "on":
+        state["oukitel"]["grid_status"] = "on"
+        state["oukitel"]["outage_started_ts"] = None
+
+    any_station_off = bool(
+        (eco_data and eco_data.get("grid_status") == "off")
+        or (ouk_data and ouk_data.get("grid_status") == "off")
+    )
+    if curr_dtek_st == "on" and not any_station_off and not eco_transition_to_off and not ouk_transition_to_off:
+        state["active_outage_message_id"] = None
+
     # 4. HYBRID real grid transitions
     emit_grid_off = eco_transition_to_off or (
         ouk_transition_to_off and not (eco_data and eco_data.get("grid_status") == "on")
@@ -502,6 +592,7 @@ def main() -> int:
         ouk_transition_to_on and not (eco_data and eco_data.get("grid_status") == "off")
     )
     if emit_grid_off and (eco_data is not None or ouk_data is not None):
+        stats["outages_count"] = int(stats.get("outages_count") or 0) + 1
         msg_id = _notify(
             build_grid_off_message(dtek_cache, eco_data, ouk=ouk_data),
             reply_to=state.get("active_outage_message_id"),
@@ -510,6 +601,8 @@ def main() -> int:
             state["active_outage_message_id"] = msg_id
     elif emit_grid_on and (eco_data is not None or ouk_data is not None):
         dur_min = eco_outage_duration_min if eco_transition_to_on else ouk_outage_duration_min
+        if dur_min:
+            stats["outage_minutes"] = int(stats.get("outage_minutes") or 0) + int(dur_min)
         _notify(
             build_grid_on_message(dur_min, dtek_cache, eco_data, ouk=ouk_data),
             reply_to=state.get("active_outage_message_id"),

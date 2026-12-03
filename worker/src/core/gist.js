@@ -23,6 +23,14 @@ export function defaultState() {
     last_tg_emergency_ts: null,
     manual_override: null,
     last_manual_dtek_trigger: null,
+    stats: {
+      date: null,
+      outages_count: 0,
+      outage_minutes: 0,
+      yesterday_date: null,
+      yesterday_count: 0,
+      yesterday_minutes: 0,
+    },
     ecoflow: {
       grid_status: null,
       offline_streak: 0,
@@ -30,12 +38,14 @@ export function defaultState() {
       outage_started_ts: null,
       warned_low_30: false,
       warned_low_23: false,
+      overheat_warned: false,
       last_soc: null,
       voltage_anomaly: false,
       auto_ctrl: {
         ac_chg_watts: null,
         max_chg_soc: null,
         ac_enabled: null,
+        ac_timer_off_at: null,
         night_ac_off: false,
         night_ac_auto_off: false,
         night_ac_applied_date: null,
@@ -50,10 +60,12 @@ export function defaultState() {
       outage_started_ts: null,
       warned_low_30: false,
       warned_low_23: false,
+      overheat_warned: false,
       last_soc: null,
       ac_enabled: null,
       dc_enabled: null,
       ac_chg_limit: null,
+      ac_timer_off_at: null,
       night_ac_off: false,
       night_ac_auto_off: false,
       night_ac_applied_date: null,
@@ -89,6 +101,10 @@ export function mergeDefaults(loaded) {
           }
         }
         base.oukitel = mergedOuk;
+      }
+    } else if (k === "stats") {
+      if (loaded.stats && typeof loaded.stats === "object" && !Array.isArray(loaded.stats)) {
+        base.stats = { ...v, ...loaded.stats };
       }
     } else if (k in loaded && loaded[k] !== null && loaded[k] !== undefined) {
       base[k] = loaded[k];

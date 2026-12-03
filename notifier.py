@@ -1,5 +1,5 @@
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 import requests
@@ -153,6 +153,10 @@ def format_ecoflow_line(eco: dict[str, Any] | None, include_voltage: bool = Fals
         details.append(f"📤 нагрузка {w_out} Вт")
     if ac_on is not None:
         details.append("220В: ВКЛ" if int(ac_on) == 1 else "220В: ВЫКЛ")
+    temp_c = eco.get("temp_c")
+    if temp_c is not None:
+        t_i = int(temp_c)
+        details.append(f"{'🔥' if t_i >= 45 else '🌡'} {t_i}°C")
     return f"{head}\n└ {' · '.join(details)}" if details else head
 
 
@@ -194,6 +198,10 @@ def format_oukitel_line(ouk: dict[str, Any] | None, include_voltage: bool = Fals
     if chg_lim is not None:
         lim_i = int(chg_lim)
         details.append("заряд: ⏸ 0% (до 23:00)" if lim_i == 0 else f"заряд: {lim_i}%")
+    temp_c = ouk.get("temp_c")
+    if temp_c is not None:
+        t_i = int(temp_c)
+        details.append(f"{'🔥' if t_i >= 45 else '🌡'} {t_i}°C")
     return f"{head}\n└ {' · '.join(details)}" if details else head
 
 
@@ -272,8 +280,25 @@ def _port_toggle_label(title: str, state_val: Any) -> str:
     return f"🔌 {title}: вкл/выкл"
 
 
-def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -> dict[str, Any]:
+def _ac_timer_label(title: str, off_at: Any, now_ts: float) -> str:
+    if off_at is not None:
+        try:
+            exp = float(off_at)
+            if exp > now_ts:
+                until_s = datetime.fromtimestamp(exp, KYIV_TZ).strftime("%H:%M")
+                return f"⏱ {title}: выкл в {until_s} (отмена)"
+        except (TypeError, ValueError):
+            pass
+    return f"⏱ {title}: 220В на 2 часа"
+
+
+def build_dashboard_keyboard(
+    cfg: Config,
+    state: dict[str, Any] | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
     st = state if isinstance(state, dict) else {}
+    cur_ts = float(now_ts) if now_ts is not None else time.time()
     rows: list[list[dict[str, str]]] = [
         [
             {"text": "🔄 Обновить заряд" if cfg.mode == "HYBRID" else "🔄 Обновить статус", "callback_data": "cb:refresh_stations"},
@@ -286,7 +311,9 @@ def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -
         ouk_dc = ouk_st.get("dc_enabled")
         ouk_lim = ouk_st.get("ac_chg_limit")
         ouk_night = bool(ouk_st.get("night_ac_off"))
+        ouk_timer = ouk_st.get("ac_timer_off_at")
         rows.append([{"text": _port_toggle_label("Розетки Oukitel", ouk_ac), "callback_data": "cb:ouk_ac_ask"}])
+        rows.append([{"text": _ac_timer_label("Oukitel", ouk_timer, cur_ts), "callback_data": "cb:ouk_ac_timer"}])
         rows.append([{"text": _port_toggle_label("USB / 12В Oukitel", ouk_dc), "callback_data": "cb:ouk_dc_ask"}])
         rows.append([
             {"text": ("✓ " if ouk_lim == 25 else "") + "🌙 Заряд 25%", "callback_data": "cb:ouk_chg_25"},
@@ -302,11 +329,13 @@ def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -
         eco_ctrl = eco_st.get("auto_ctrl") if isinstance(eco_st.get("auto_ctrl"), dict) else {}
         eco_ac = eco_ctrl.get("ac_enabled")
         eco_night = bool(eco_ctrl.get("night_ac_off"))
+        eco_timer = eco_ctrl.get("ac_timer_off_at")
         rows.append([
             {"text": "⚡ EcoFlow: Быстро 800Вт", "callback_data": "cb:ef_turbo"},
             {"text": "🌙 EcoFlow: Тихо 250Вт", "callback_data": "cb:ef_quiet"},
         ])
         rows.append([{"text": _port_toggle_label("Розетки EcoFlow", eco_ac), "callback_data": "cb:ef_ac_ask"}])
+        rows.append([{"text": _ac_timer_label("EcoFlow", eco_timer, cur_ts), "callback_data": "cb:ef_ac_timer"}])
         rows.append([{
             "text": "✅ Ночь EcoFlow (220В выкл 00–09): ВКЛ" if eco_night else "🌙 Ночь EcoFlow (220В выкл 00–09): ВЫКЛ",
             "callback_data": "cb:ef_night_ac",
@@ -329,9 +358,52 @@ def build_dashboard_keyboard(cfg: Config, state: dict[str, Any] | None = None) -
     return {"inline_keyboard": rows}
 
 
+def _parse_slot_dt_kyiv(date_str: str, hhmm: str) -> datetime | None:
+    try:
+        base_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        if hhmm == "24:00":
+            return datetime.combine(base_date + timedelta(days=1), datetime.min.time(), tzinfo=KYIV_TZ)
+        h, m = map(int, hhmm.split(":"))
+        return datetime(base_date.year, base_date.month, base_date.day, h, m, tzinfo=KYIV_TZ)
+    except Exception:
+        return None
+
+
+def format_dtek_countdown(dtek: dict[str, Any] | None, now_kyiv: datetime) -> str:
+    if not isinstance(dtek, dict):
+        return ""
+    today_str = dtek.get("date_today") or now_kyiv.strftime("%Y-%m-%d")
+    tmrw_str = dtek.get("date_tomorrow") or (now_kyiv + timedelta(days=1)).strftime("%Y-%m-%d")
+    next_start: tuple[datetime, str] | None = None
+
+    for d_str, key in ((today_str, "schedule_today"), (tmrw_str, "schedule_tomorrow")):
+        for slot in dtek.get(key) or []:
+            s_str = slot.get("start")
+            e_str = slot.get("end")
+            if not s_str or not e_str:
+                continue
+            s_dt = _parse_slot_dt_kyiv(d_str, s_str)
+            e_dt = _parse_slot_dt_kyiv(d_str, e_str)
+            if not s_dt or not e_dt:
+                continue
+            if e_dt <= s_dt:
+                e_dt += timedelta(days=1)
+            if s_dt <= now_kyiv < e_dt:
+                rem = max(1, int(round((e_dt - now_kyiv).total_seconds() / 60.0)))
+                return f"⏳ <b>Включение по графику:</b> через ~{format_duration_minutes(rem)} (в {e_str})"
+            if s_dt > now_kyiv and (next_start is None or s_dt < next_start[0]):
+                next_start = (s_dt, s_str)
+
+    if next_start is not None:
+        rem = max(1, int(round((next_start[0] - now_kyiv).total_seconds() / 60.0)))
+        return f"⏳ <b>До отключения по графику:</b> {format_duration_minutes(rem)} (в {next_start[1]})"
+    return ""
+
+
 def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetime) -> list[str]:
     if not isinstance(state, dict):
         return []
+    now_ts = now_kyiv.timestamp()
     lines: list[str] = []
     if state.get("auto_control_paused"):
         lines.append("⏸ <b>Авто-режим на паузе</b>")
@@ -348,11 +420,24 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
     if night_stations:
         lines.append(f"🌙 <b>Ночь 220В (00:00–09:00):</b> {', '.join(night_stations)}")
 
+    for label, raw_exp in (
+        ("Oukitel", (state.get("oukitel") or {}).get("ac_timer_off_at")),
+        ("EcoFlow", ((state.get("ecoflow") or {}).get("auto_ctrl") or {}).get("ac_timer_off_at")),
+    ):
+        if raw_exp is not None:
+            try:
+                exp_f = float(raw_exp)
+                if exp_f > now_ts:
+                    u_str = datetime.fromtimestamp(exp_f, KYIV_TZ).strftime("%H:%M")
+                    lines.append(f"⏱ <b>Таймер 220В {label}:</b> выкл в {u_str}")
+            except (TypeError, ValueError):
+                pass
+
     override = state.get("manual_override")
     if isinstance(override, dict) and override.get("expires_at") is not None:
         try:
             exp_ts = float(override["expires_at"])
-            if exp_ts > now_kyiv.timestamp():
+            if exp_ts > now_ts:
                 until_str = datetime.fromtimestamp(exp_ts, KYIV_TZ).strftime("%H:%M")
                 watts = override.get("watts")
                 pct = override.get("pct")
@@ -360,6 +445,29 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
                 lines.append(f"🖐 <b>Ручная зарядка до {until_str}</b>{suffix}")
         except (TypeError, ValueError):
             pass
+
+    stats = state.get("stats")
+    if isinstance(stats, dict):
+        t_cnt = int(stats.get("outages_count") or 0)
+        t_min = int(stats.get("outage_minutes") or 0)
+        for st_key in ("ecoflow", "oukitel"):
+            s_obj = state.get(st_key) or {}
+            if s_obj.get("grid_status") == "off" and s_obj.get("outage_started_ts"):
+                try:
+                    t_min += max(0, int(round((now_ts - float(s_obj["outage_started_ts"])) / 60.0)))
+                    break
+                except (TypeError, ValueError):
+                    pass
+        y_cnt = int(stats.get("yesterday_count") or 0)
+        y_min = int(stats.get("yesterday_minutes") or 0)
+        stat_parts: list[str] = []
+        if t_cnt > 0 or t_min > 0:
+            stat_parts.append(f"сегодня {t_cnt} откл. ({format_duration_minutes(t_min)})")
+        if y_cnt > 0 or y_min > 0:
+            stat_parts.append(f"вчера {y_cnt} откл. ({format_duration_minutes(y_min)})")
+        if stat_parts:
+            lines.append(f"📊 <b>Факт света:</b> {' · '.join(stat_parts)}")
+
     return lines
 
 
@@ -396,7 +504,11 @@ def build_pinned_dashboard(
         else:
             header = "🟡 <b>Сайт ДТЭК временно недоступен</b>"
 
-    lines = [header, ""]
+    lines = [header]
+    countdown = format_dtek_countdown(dtek, now)
+    if countdown:
+        lines.append(countdown)
+    lines.append("")
     lines.extend(format_dtek_block(dtek, include_schedule=True))
 
     if dtek and not dtek.get("schedule_tomorrow") and dtek_status != "dtek_unavailable":
@@ -483,6 +595,53 @@ def build_pre_outage_warning(
     if st_lines:
         lines.append("")
         lines.extend(st_lines)
+
+    tips: list[str] = []
+    for label, st in (("EcoFlow", eco), ("Oukitel", ouk)):
+        if not st or st.get("grid_status") == "offline":
+            continue
+        soc = st.get("soc")
+        if soc is not None and int(soc) < 80:
+            tips.append(f"💡 Заряд {label} ({soc}%) ниже 80% — можно ускорить зарядку кнопкой ниже.")
+        if st.get("ac_enabled") == 0:
+            tips.append(f"🔌 Розетки 220В на {label} сейчас выключены.")
+    if tips:
+        lines.extend(["", *tips])
+    return "\n".join(lines)
+
+
+def build_pre_outage_keyboard(
+    cfg: Config,
+    eco: dict[str, Any] | None,
+    ouk: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    if cfg.oukitel_active and cfg.oukitel_auto_control and ouk and ouk.get("grid_status") != "offline":
+        soc = ouk.get("soc")
+        if (soc is None or int(soc) < 95) and ouk.get("ac_chg_limit") != 100:
+            rows.append([{"text": "⚡ Дозарядить Oukitel 100%", "callback_data": "cb:ouk_chg_100"}])
+        if ouk.get("ac_enabled") == 0:
+            rows.append([{"text": "🔌 Включить розетки Oukitel", "callback_data": "cb:ouk_ac_ask"}])
+    if cfg.ecoflow_active and cfg.ecoflow_auto_control and eco and eco.get("grid_status") != "offline":
+        soc = eco.get("soc")
+        if soc is None or int(soc) < 95:
+            rows.append([{"text": "⚡ EcoFlow: Быстро 800Вт", "callback_data": "cb:ef_turbo"}])
+        if eco.get("ac_enabled") == 0:
+            rows.append([{"text": "🔌 Включить розетки EcoFlow", "callback_data": "cb:ef_ac_ask"}])
+    rows.append([{"text": "🔄 Обновить заряд", "callback_data": "cb:refresh_stations"}])
+    return {"inline_keyboard": rows}
+
+
+def build_overheat_message(station: dict[str, Any], station_name: str = "OUKITEL") -> str:
+    tc = station.get("temp_c", "?")
+    lines = [
+        f"🔥 <b>Перегрев {station_name} — {tc}°C!</b>",
+        "Проверьте охлаждение и свободный доступ воздуха вокруг станции.",
+        "⚙️ Мощность зарядки автоматически снижается для защиты батареи.",
+    ]
+    line = format_oukitel_line(station) if station_name == "OUKITEL" else format_ecoflow_line(station)
+    if line:
+        lines.extend(["", line])
     return "\n".join(lines)
 
 
@@ -610,7 +769,11 @@ def build_dtek_change_message(
     else:
         header = "📅 <b>ДТЭК: обновился график отключений</b>"
 
-    lines = [header, ""]
+    lines = [header]
+    countdown = format_dtek_countdown(dtek, datetime.now(KYIV_TZ))
+    if countdown:
+        lines.append(countdown)
+    lines.append("")
     lines.extend(format_dtek_block(dtek, include_schedule=True))
 
     new_today_slots = dtek.get("schedule_today") or []

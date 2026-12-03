@@ -657,32 +657,51 @@ def apply_oukitel_actions(
 
     notes: list[str] = []
     client = OukitelClient(cfg, state)
+    cur_ts = time.time() if now_ts is None else float(now_ts)
 
-    # 1. Per-station Night 220V inverter OFF (00:00-08:59 Kyiv) with 09:00 auto-restore
+    # 1. Per-station 2h AC timer & Night 220V inverter OFF (00:00-08:59 Kyiv) with 09:00 auto-restore
     is_night_ac_window = 0 <= now_kyiv.hour < 9
     night_ac_off = bool(ouk_state.get("night_ac_off"))
     today_str = now_kyiv.strftime("%Y-%m-%d")
     current_ac = ouk.get("ac_enabled") if ouk.get("ac_enabled") is not None else ouk_state.get("ac_enabled")
 
-    if night_ac_off and is_night_ac_window:
-        if ouk_state.get("night_ac_applied_date") != today_str:
-            ouk_state["night_ac_applied_date"] = today_str
-            if current_ac == 1:
-                ac_res = client.set_ac_enabled(False)
-                if ac_res.get("ok"):
-                    ouk_state["ac_enabled"] = 0
-                    ouk_state["night_ac_auto_off"] = True
-                    notes.append("🌙 Oukitel: розетки 220В ВЫКЛ (ночной режим 00:00–09:00)")
-    elif ouk_state.get("night_ac_auto_off"):
-        ouk_state["night_ac_auto_off"] = False
-        ouk_state["night_ac_applied_date"] = None
-        if current_ac == 0:
-            ac_res = client.set_ac_enabled(True)
-            if ac_res.get("ok"):
-                ouk_state["ac_enabled"] = 1
-                notes.append("☀️ Oukitel: розетки 220В ВКЛ (окончание ночного режима 09:00)")
+    timer_off_at = ouk_state.get("ac_timer_off_at")
+    ac_timer_active = False
+    if timer_off_at is not None:
+        try:
+            if cur_ts >= float(timer_off_at):
+                ouk_state["ac_timer_off_at"] = None
+                if current_ac == 1:
+                    ac_res = client.set_ac_enabled(False)
+                    if ac_res.get("ok"):
+                        ouk_state["ac_enabled"] = 0
+                        current_ac = 0
+                        notes.append("⏱ Oukitel: розетки 220В ВЫКЛ (истёк таймер 2 ч)")
+            else:
+                ac_timer_active = True
+        except (TypeError, ValueError):
+            ouk_state["ac_timer_off_at"] = None
 
-    # 2. Charging control (skip if running on battery or manual override is active)
+    if not ac_timer_active:
+        if night_ac_off and is_night_ac_window:
+            if ouk_state.get("night_ac_applied_date") != today_str:
+                ouk_state["night_ac_applied_date"] = today_str
+                if current_ac == 1:
+                    ac_res = client.set_ac_enabled(False)
+                    if ac_res.get("ok"):
+                        ouk_state["ac_enabled"] = 0
+                        ouk_state["night_ac_auto_off"] = True
+                        notes.append("🌙 Oukitel: розетки 220В ВЫКЛ (ночной режим 00:00–09:00)")
+        elif ouk_state.get("night_ac_auto_off"):
+            ouk_state["night_ac_auto_off"] = False
+            ouk_state["night_ac_applied_date"] = None
+            if current_ac == 0:
+                ac_res = client.set_ac_enabled(True)
+                if ac_res.get("ok"):
+                    ouk_state["ac_enabled"] = 1
+                    notes.append("☀️ Oukitel: розетки 220В ВКЛ (окончание ночного режима 09:00)")
+
+    # 2. Charging control (skip if running on battery)
     dtek_status = (state.get("dtek_cache") or {}).get("status") if isinstance(state, dict) else None
     grid_allows_charge = ouk.get("grid_status") == "on" or (
         ouk.get("grid_status") == "unknown" and dtek_status == "on"
@@ -690,11 +709,24 @@ def apply_oukitel_actions(
     if not grid_allows_charge:
         return notes
 
+    temp_c = ouk.get("temp_c")
+    is_overheated = temp_c is not None and int(temp_c) >= 45
+    current_lim = ouk.get("ac_chg_limit")
+    if current_lim is None:
+        current_lim = ouk_state.get("ac_chg_limit")
+
+    # Thermal protection overrides manual_override when >= 45°C
+    if is_overheated and (current_lim is None or int(current_lim) > 25):
+        res = client.set_ac_charging_limit(25)
+        if res.get("ok"):
+            ouk_state["ac_chg_limit"] = 25
+            notes.append(f"🌡 Oukitel: заряд снижен до 25% (защита от перегрева {int(temp_c)}°C)")
+        return notes
+
     if isinstance(state, dict):
         override = state.get("manual_override")
         if isinstance(override, dict) and override.get("expires_at") is not None:
             try:
-                cur_ts = time.time() if now_ts is None else float(now_ts)
                 if float(override["expires_at"]) > cur_ts:
                     return notes
             except (TypeError, ValueError):
@@ -743,9 +775,10 @@ def apply_oukitel_actions(
             target_pct = 60
             reason = "обычный режим"
 
-    current_lim = ouk.get("ac_chg_limit")
-    if current_lim is None:
-        current_lim = ouk_state.get("ac_chg_limit")
+    if is_overheated and target_pct > 25:
+        target_pct = 25
+        reason = f"защита от перегрева {int(temp_c)}°C"
+
     if current_lim == target_pct:
         return notes
 

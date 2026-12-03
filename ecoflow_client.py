@@ -198,6 +198,8 @@ class EcoFlowClient:
             ac_enabled_raw = _pick_numeric(flat, ["inv.cfgAcEnabled", "pd.acEnabled", "acEnabled"], "cfgAcEnabled")
             watts_in_raw = _pick_numeric(flat, ["pd.wattsInSum", "wattsInSum"], "wattsInSum")
             watts_out_raw = _pick_numeric(flat, ["pd.wattsOutSum", "wattsOutSum"], "wattsOutSum")
+            temp_raw = _pick_numeric(flat, ["bms_bmsStatus.temp", "pd.carTemp", "inv.outTemp", "temp"], "temp")
+            temp_c = int(round(temp_raw)) if (temp_raw is not None and -20 <= temp_raw <= 120) else None
 
             chg_rem = _pick_numeric(
                 flat,
@@ -256,6 +258,7 @@ class EcoFlowClient:
                 "ac_in_vol_v": ac_in_vol_v,
                 "ac_in_freq_hz": ac_in_freq_hz,
                 "remain_minutes": remain_minutes,
+                "temp_c": temp_c,
                 "api_ok": True,
             }
         except Exception:

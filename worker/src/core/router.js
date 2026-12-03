@@ -11,12 +11,14 @@ import {
   answerCallbackQuery,
   buildConfirmAcKeyboard,
   buildDashboardKeyboard,
+  buildDiagMessage,
   buildPinnedDashboard,
   buildScheduleMessage,
   buildStatusMessage,
   determineChatTitle,
   editMessageReplyMarkup,
   editMessageText,
+  formatKyivHHMM,
   isQuietHoursKyiv,
   pinChatMessage,
   runWithServiceCleanup,
@@ -199,7 +201,10 @@ function applyStationSnapshotToState(state, ecoData, oukData) {
       state.oukitel.grid_status = oukData.grid_status;
     } else if (oukData.grid_status === "unknown") {
       const prevOuk = state.oukitel.grid_status;
-      if (!prevOuk || prevOuk === "offline" || (prevOuk === "off" && state.dtek_cache?.status === "on")) {
+      if (state.dtek_cache?.status === "on") {
+        state.oukitel.grid_status = "on";
+        state.oukitel.outage_started_ts = null;
+      } else if (!prevOuk || prevOuk === "offline") {
         state.oukitel.grid_status = "unknown";
       }
     } else if (oukData.api_ok && oukData.grid_status === "offline") {
@@ -476,6 +481,99 @@ function evaluateEconomyUrgency(state, nowDate = new Date()) {
     }
   }
   return { outageSoon, isEmergency };
+}
+
+async function handleToggleAcTimer(cfg, target, fetchFn) {
+  const isOuk = target === "ouk";
+  const label = isOuk ? "Oukitel" : "EcoFlow";
+  if ((isOuk && !cfg.oukitelActive) || (!isOuk && !cfg.ecoflowActive)) {
+    return { ok: false, message: `ℹ️ ${label} не подключена.` };
+  }
+  if ((isOuk && !cfg.oukitelAutoControl) || (!isOuk && !cfg.ecoflowAutoControl)) {
+    return { ok: false, message: `⚠️ Управление ${label} отключено.` };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const pre = await loadState(cfg, fetchFn);
+  const curTimer = isOuk
+    ? pre.oukitel?.ac_timer_off_at
+    : pre.ecoflow?.auto_ctrl?.ac_timer_off_at;
+  const wasActive = curTimer !== null && curTimer !== undefined && Number(curTimer) > nowSec;
+
+  const { ecoData, oukData } = await pollActiveStations(cfg, pre, fetchFn);
+
+  if (wasActive) {
+    const { state } = await updateState(
+      cfg,
+      (s) => {
+        applyStationSnapshotToState(s, ecoData, oukData);
+        if (isOuk) {
+          s.oukitel = s.oukitel || {};
+          s.oukitel.ac_timer_off_at = null;
+        } else {
+          s.ecoflow = s.ecoflow || {};
+          s.ecoflow.auto_ctrl = s.ecoflow.auto_ctrl || {};
+          s.ecoflow.auto_ctrl.ac_timer_off_at = null;
+        }
+      },
+      fetchFn
+    );
+    const beforeMeta = structuredClone(state);
+    await syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn);
+    if (dashboardMetaChanged(beforeMeta, state)) {
+      await updateState(cfg, (s) => applyDashboardMetaToState(s, state), fetchFn);
+    }
+    return { ok: true, message: `⏱ Таймер 220В ${label} отменён` };
+  }
+
+  // Activate 2-hour timer: ensure 220V inverter is turned ON if currently OFF
+  if (isOuk) {
+    if (!oukData?.api_ok || oukData.grid_status === "offline") {
+      return { ok: false, message: "❌ Oukitel не в сети или не отвечает" };
+    }
+    if (Number(oukData.ac_enabled ?? pre.oukitel?.ac_enabled) !== 1) {
+      const res = await setOukitelAcEnabled(cfg, pre, true, fetchFn);
+      if (!res.ok) return { ok: false, message: `❌ ${res.error}` };
+      oukData.ac_enabled = 1;
+    }
+  } else {
+    if (!ecoData?.api_ok || ecoData.grid_status === "offline") {
+      return { ok: false, message: "❌ EcoFlow не в сети или не отвечает" };
+    }
+    if (Number(ecoData.ac_enabled ?? pre.ecoflow?.auto_ctrl?.ac_enabled) !== 1) {
+      const res = await setEcoFlowAcEnabled(cfg, 1, fetchFn);
+      if (!res.ok) return { ok: false, message: `❌ ${res.error}` };
+      ecoData.ac_enabled = 1;
+    }
+  }
+
+  const offAt = nowSec + MANUAL_OVERRIDE_TTL_SEC;
+  const { state } = await updateState(
+    cfg,
+    (s) => {
+      applyStationSnapshotToState(s, ecoData, oukData);
+      if (isOuk) {
+        s.oukitel = s.oukitel || {};
+        s.oukitel.ac_enabled = 1;
+        s.oukitel.ac_timer_off_at = offAt;
+      } else {
+        s.ecoflow = s.ecoflow || {};
+        s.ecoflow.auto_ctrl = s.ecoflow.auto_ctrl || {};
+        s.ecoflow.auto_ctrl.ac_enabled = 1;
+        s.ecoflow.auto_ctrl.ac_timer_off_at = offAt;
+      }
+    },
+    fetchFn
+  );
+  const beforeMeta = structuredClone(state);
+  await syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn);
+  if (dashboardMetaChanged(beforeMeta, state)) {
+    await updateState(cfg, (s) => applyDashboardMetaToState(s, state), fetchFn);
+  }
+  return {
+    ok: true,
+    message: `⏱ Розетки ${label} 220В включены до ${formatKyivHHMM(offAt)} (2 ч)`,
+  };
 }
 
 async function handleToggleNightAc(cfg, target, fetchFn) {
@@ -1095,6 +1193,12 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
     return;
   }
 
+  if (data === "cb:ouk_ac_timer" || data === "cb:ef_ac_timer") {
+    const res = await handleToggleAcTimer(cfg, data === "cb:ouk_ac_timer" ? "ouk" : "ef", fetchFn);
+    await answerCallbackQuery(cfg, cqId, res.message, !res.ok, fetchFn);
+    return;
+  }
+
   if (data === "cb:ouk_night_ac" || data === "cb:ef_night_ac") {
     const res = await handleToggleNightAc(cfg, data === "cb:ouk_night_ac" ? "ouk" : "ef", fetchFn);
     await answerCallbackQuery(cfg, cqId, res.message, !res.ok, fetchFn);
@@ -1183,6 +1287,39 @@ async function handleSlashCommand(cfg, message, fetchFn) {
       },
       fetchFn
     );
+    return;
+  }
+
+  if (cmd === "diag") {
+    const t0 = Date.now();
+    const state = await loadState(cfg, fetchFn);
+    const gistMs = Date.now() - t0;
+
+    let ecoData = null;
+    let ecoMs = 0;
+    if (cfg.ecoflowActive) {
+      const te = Date.now();
+      ecoData = await fetchEcoFlowStatus(cfg, fetchFn);
+      ecoMs = Date.now() - te;
+    }
+
+    let oukData = null;
+    let oukMs = 0;
+    if (cfg.oukitelActive) {
+      const to = Date.now();
+      oukData = await fetchOukitelStatus(cfg, state, fetchFn);
+      oukMs = Date.now() - to;
+    }
+
+    const body = buildDiagMessage(
+      cfg,
+      state,
+      { gistMs, ecoMs, oukMs },
+      ecoData,
+      oukData,
+      new Date()
+    );
+    await sendMessage(cfg, cfg.telegramChatId, body, { disableNotification: quiet }, fetchFn);
     return;
   }
 

@@ -190,6 +190,7 @@ function emptyOfflineEco(apiOk) {
     ac_in_vol_v: null,
     ac_in_freq_hz: null,
     remain_minutes: null,
+    temp_c: null,
     api_ok: apiOk,
   };
 }
@@ -305,6 +306,10 @@ export async function fetchEcoFlowStatus(cfg, fetchFn = fetch) {
       ac_in_vol_v: acInVolV,
       ac_in_freq_hz: acInFreqHz,
       remain_minutes: remainMinutes,
+      temp_c: (() => {
+        const t = pickNumeric(flat, ["bms_bmsStatus.temp", "pd.carTemp", "inv.outTemp", "temp"], "temp");
+        return t !== null && t >= -20 && t <= 120 ? Math.round(t) : null;
+      })(),
       api_ok: true,
     };
   } catch {

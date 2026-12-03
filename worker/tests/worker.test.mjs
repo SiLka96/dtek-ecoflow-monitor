@@ -28,6 +28,7 @@ import {
   buildDashboardKeyboard,
   buildPinnedDashboard,
   buildScheduleMessage,
+  formatDtekCountdown,
   runWithServiceCleanup,
 } from "../src/core/telegram.js";
 import { handleUpdate } from "../src/core/router.js";
@@ -218,22 +219,24 @@ test("Dynamic inline keyboard reflects active stations and pause state", () => {
     })
   );
   const kbActive = buildDashboardKeyboard(cfgAll, { auto_control_paused: false, oukitel: { ac_enabled: 1, dc_enabled: 0, ac_chg_limit: 25 } });
-  assert.equal(kbActive.inline_keyboard.length, 10);
+  assert.equal(kbActive.inline_keyboard.length, 12);
   assert.equal(kbActive.inline_keyboard[1][0].callback_data, "cb:ouk_ac_ask");
   assert.match(kbActive.inline_keyboard[1][0].text, /ВКЛ/);
-  assert.equal(kbActive.inline_keyboard[2][0].callback_data, "cb:ouk_dc_ask");
-  assert.match(kbActive.inline_keyboard[2][0].text, /USB \/ 12В Oukitel: ВЫКЛ/);
-  assert.equal(kbActive.inline_keyboard[3][0].callback_data, "cb:ouk_chg_25");
-  assert.match(kbActive.inline_keyboard[3][0].text, /^✓/);
-  assert.equal(kbActive.inline_keyboard[4][0].callback_data, "cb:ouk_night_ac");
-  assert.equal(kbActive.inline_keyboard[5][0].callback_data, "cb:ef_turbo");
-  assert.equal(kbActive.inline_keyboard[6][0].callback_data, "cb:ef_ac_ask");
-  assert.equal(kbActive.inline_keyboard[7][0].callback_data, "cb:ef_night_ac");
-  assert.equal(kbActive.inline_keyboard[8][0].callback_data, "cb:toggle_economy");
-  assert.equal(kbActive.inline_keyboard[9][0].text, "🤖 Авто-режим: ВКЛ");
+  assert.equal(kbActive.inline_keyboard[2][0].callback_data, "cb:ouk_ac_timer");
+  assert.equal(kbActive.inline_keyboard[3][0].callback_data, "cb:ouk_dc_ask");
+  assert.match(kbActive.inline_keyboard[3][0].text, /USB \/ 12В Oukitel: ВЫКЛ/);
+  assert.equal(kbActive.inline_keyboard[4][0].callback_data, "cb:ouk_chg_25");
+  assert.match(kbActive.inline_keyboard[4][0].text, /^✓/);
+  assert.equal(kbActive.inline_keyboard[5][0].callback_data, "cb:ouk_night_ac");
+  assert.equal(kbActive.inline_keyboard[6][0].callback_data, "cb:ef_turbo");
+  assert.equal(kbActive.inline_keyboard[7][0].callback_data, "cb:ef_ac_ask");
+  assert.equal(kbActive.inline_keyboard[8][0].callback_data, "cb:ef_ac_timer");
+  assert.equal(kbActive.inline_keyboard[9][0].callback_data, "cb:ef_night_ac");
+  assert.equal(kbActive.inline_keyboard[10][0].callback_data, "cb:toggle_economy");
+  assert.equal(kbActive.inline_keyboard[11][0].text, "🤖 Авто-режим: ВКЛ");
 
   const kbPaused = buildDashboardKeyboard(cfgAll, { auto_control_paused: true });
-  assert.equal(kbPaused.inline_keyboard[9][0].text, "⏸ Авто-режим: НА ПАУЗЕ");
+  assert.equal(kbPaused.inline_keyboard[11][0].text, "⏸ Авто-режим: НА ПАУЗЕ");
 
 
   const confirmKb = buildConfirmAcKeyboard("ef", 1);
@@ -1678,5 +1681,50 @@ test("OUKITEL bypass grid detection + EcoFlow DC-off ban + beacon & webhook serv
   );
   assert.equal(panelState.economy_mode, true);
   assert.match(svcToasts.at(-1), /Экономия \(23–06\) ВКЛ/);
+
+  // 2h AC timer toggle ON -> cancel, countdown formatting, and /diag command
+  await handleUpdate(
+    cfgOuk,
+    {
+      update_id: 98,
+      callback_query: {
+        id: "timer1",
+        data: "cb:ouk_ac_timer",
+        message: { message_id: 100, chat: { id: -100999888777 } },
+      },
+    },
+    svcMock
+  );
+  assert.ok(Number(panelState.oukitel.ac_timer_off_at) > Math.floor(Date.now() / 1000));
+  assert.match(svcToasts.at(-1), /включены до/);
+
+  await handleUpdate(
+    cfgOuk,
+    {
+      update_id: 99,
+      callback_query: {
+        id: "timer2",
+        data: "cb:ouk_ac_timer",
+        message: { message_id: 100, chat: { id: -100999888777 } },
+      },
+    },
+    svcMock
+  );
+  assert.equal(panelState.oukitel.ac_timer_off_at, null);
+  assert.match(svcToasts.at(-1), /отменён/);
+
+  const cdStr = formatDtekCountdown(
+    { date_today: "2026-12-03", schedule_today: [{ start: "15:00", end: "18:00" }] },
+    new Date("2026-12-03T12:00:00Z") // 14:00 Kyiv
+  );
+  assert.match(cdStr, /До отключения по графику:<\/b> 1 ч/);
+
+  await handleUpdate(
+    cfgOuk,
+    { update_id: 100, message: { chat: { id: -100999888777 }, text: "/diag" } },
+    svcMock
+  );
+  assert.match(panelSentTexts.at(-1), /Диагностика системы/);
+  assert.match(panelSentTexts.at(-1), /OUKITEL Cloud:.*онлайн/);
 });
 
