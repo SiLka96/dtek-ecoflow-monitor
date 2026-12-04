@@ -709,8 +709,8 @@ def main() -> int:
             state=state,
             now_ts=now_ts,
         ))
-    if ctrl_notes and not args.force_report:
-        _notify("\n".join(ctrl_notes))
+    if ctrl_notes:
+        print("AutoCtrl notes:", " | ".join(ctrl_notes))
 
     # 6. Manual --force-report
     if args.force_report:
