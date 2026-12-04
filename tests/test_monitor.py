@@ -188,7 +188,13 @@ class TestMonitor(unittest.TestCase):
         )
         kb_eco = build_dashboard_keyboard(cfg_eco, {"auto_control_paused": True})
         self.assertEqual(len(kb_eco["inline_keyboard"]), 7)
-        self.assertEqual(kb_eco["inline_keyboard"][3][0]["callback_data"], "cb:ef_ac_timer")
+        self.assertEqual(kb_eco["inline_keyboard"][1][0]["callback_data"], "cb:ef_ac_ask")
+        self.assertEqual(kb_eco["inline_keyboard"][2][0]["callback_data"], "cb:ef_ac_timer")
+        self.assertIn("Таймер 120 минут для розеток", kb_eco["inline_keyboard"][2][0]["text"])
+        self.assertEqual(
+            [b["callback_data"] for b in kb_eco["inline_keyboard"][3]],
+            ["cb:ef_quiet", "cb:ef_med", "cb:ef_turbo"],
+        )
         self.assertEqual(kb_eco["inline_keyboard"][4][0]["callback_data"], "cb:ef_night_ac")
         self.assertEqual(kb_eco["inline_keyboard"][5][0]["callback_data"], "cb:toggle_economy")
         self.assertEqual(kb_eco["inline_keyboard"][6][0]["text"], "⏸ Авто-режим: НА ПАУЗЕ")

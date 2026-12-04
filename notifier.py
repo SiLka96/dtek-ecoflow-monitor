@@ -343,10 +343,10 @@ def _ac_timer_label(title: str, off_at: Any, now_ts: float) -> str:
             exp = float(off_at)
             if exp > now_ts:
                 until_s = datetime.fromtimestamp(exp, KYIV_TZ).strftime("%H:%M")
-                return f"⏱ {title}: выкл в {until_s} (отмена)"
+                return f"⏱ Таймер розеток {title}: выкл в {until_s} (отмена)"
         except (TypeError, ValueError):
             pass
-    return f"⏱ {title}: 220В на 2 часа"
+    return f"⏱ Таймер 120 минут для розеток {title}"
 
 
 def build_dashboard_keyboard(
@@ -388,13 +388,13 @@ def build_dashboard_keyboard(
         eco_watts = eco_ctrl.get("ac_chg_watts")
         eco_night = bool(eco_ctrl.get("night_ac_off"))
         eco_timer = eco_ctrl.get("ac_timer_off_at")
-        rows.append([
-            {"text": ("✓ " if eco_watts == cfg.ecoflow_turbo_watts else "") + f"⚡ EF {cfg.ecoflow_turbo_watts}Вт", "callback_data": "cb:ef_turbo"},
-            {"text": ("✓ " if eco_watts == 500 else "") + "⚖️ EF 500Вт", "callback_data": "cb:ef_med"},
-            {"text": ("✓ " if eco_watts == cfg.ecoflow_quiet_watts else "") + f"🌙 EF {cfg.ecoflow_quiet_watts}Вт", "callback_data": "cb:ef_quiet"},
-        ])
         rows.append([{"text": _port_toggle_label("Розетки EcoFlow", eco_ac), "callback_data": "cb:ef_ac_ask"}])
         rows.append([{"text": _ac_timer_label("EcoFlow", eco_timer, cur_ts), "callback_data": "cb:ef_ac_timer"}])
+        rows.append([
+            {"text": ("✓ " if eco_watts == cfg.ecoflow_quiet_watts else "") + f"🌙 EF {cfg.ecoflow_quiet_watts}Вт", "callback_data": "cb:ef_quiet"},
+            {"text": ("✓ " if eco_watts == 500 else "") + "⚖️ EF 500Вт", "callback_data": "cb:ef_med"},
+            {"text": ("✓ " if eco_watts == cfg.ecoflow_turbo_watts else "") + f"⚡ EF {cfg.ecoflow_turbo_watts}Вт", "callback_data": "cb:ef_turbo"},
+        ])
         rows.append([{
             "text": "✅ Ночь EcoFlow (220В выкл 00–09): ВКЛ" if eco_night else "🌙 Ночь EcoFlow (220В выкл 00–09): ВЫКЛ",
             "callback_data": "cb:ef_night_ac",

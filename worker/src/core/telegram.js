@@ -361,10 +361,10 @@ function acTimerLabel(title, offAt, nowSec) {
   if (offAt !== null && offAt !== undefined) {
     const exp = Number(offAt);
     if (Number.isFinite(exp) && exp > nowSec) {
-      return `⏱ ${title}: выкл в ${formatKyivHHMM(exp)} (отмена)`;
+      return `⏱ Таймер розеток ${title}: выкл в ${formatKyivHHMM(exp)} (отмена)`;
     }
   }
-  return `⏱ ${title}: 220В на 2 часа`;
+  return `⏱ Таймер 120 минут для розеток ${title}`;
 }
 
 export function buildDashboardKeyboard(cfg, state = null, nowDate = new Date()) {
@@ -411,22 +411,22 @@ export function buildDashboardKeyboard(cfg, state = null, nowDate = new Date()) 
     const ecoWatts = ecoCtrl.ac_chg_watts;
     const ecoNight = Boolean(ecoCtrl.night_ac_off);
     const ecoTimer = ecoCtrl.ac_timer_off_at;
+    rows.push([{ text: portToggleLabel("Розетки EcoFlow", ecoAc), callback_data: "cb:ef_ac_ask" }]);
+    rows.push([{ text: acTimerLabel("EcoFlow", ecoTimer, nowSec), callback_data: "cb:ef_ac_timer" }]);
     rows.push([
       {
-        text: `${ecoWatts === cfg.ecoflowTurboWatts ? "✓ " : ""}⚡ EF ${cfg.ecoflowTurboWatts}Вт`,
-        callback_data: "cb:ef_turbo",
+        text: `${ecoWatts === cfg.ecoflowQuietWatts ? "✓ " : ""}🌙 EF ${cfg.ecoflowQuietWatts}Вт`,
+        callback_data: "cb:ef_quiet",
       },
       {
         text: `${ecoWatts === 500 ? "✓ " : ""}⚖️ EF 500Вт`,
         callback_data: "cb:ef_med",
       },
       {
-        text: `${ecoWatts === cfg.ecoflowQuietWatts ? "✓ " : ""}🌙 EF ${cfg.ecoflowQuietWatts}Вт`,
-        callback_data: "cb:ef_quiet",
+        text: `${ecoWatts === cfg.ecoflowTurboWatts ? "✓ " : ""}⚡ EF ${cfg.ecoflowTurboWatts}Вт`,
+        callback_data: "cb:ef_turbo",
       },
     ]);
-    rows.push([{ text: portToggleLabel("Розетки EcoFlow", ecoAc), callback_data: "cb:ef_ac_ask" }]);
-    rows.push([{ text: acTimerLabel("EcoFlow", ecoTimer, nowSec), callback_data: "cb:ef_ac_timer" }]);
     rows.push([
       {
         text: ecoNight

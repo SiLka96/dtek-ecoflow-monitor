@@ -230,9 +230,13 @@ test("Dynamic inline keyboard reflects active stations and pause state", () => {
   assert.equal(kbActive.inline_keyboard[4][0].callback_data, "cb:ouk_chg_25");
   assert.match(kbActive.inline_keyboard[4][0].text, /^✓/);
   assert.equal(kbActive.inline_keyboard[5][0].callback_data, "cb:ouk_night_ac");
-  assert.equal(kbActive.inline_keyboard[6][0].callback_data, "cb:ef_turbo");
-  assert.equal(kbActive.inline_keyboard[7][0].callback_data, "cb:ef_ac_ask");
-  assert.equal(kbActive.inline_keyboard[8][0].callback_data, "cb:ef_ac_timer");
+  assert.equal(kbActive.inline_keyboard[6][0].callback_data, "cb:ef_ac_ask");
+  assert.equal(kbActive.inline_keyboard[7][0].callback_data, "cb:ef_ac_timer");
+  assert.match(kbActive.inline_keyboard[7][0].text, /Таймер 120 минут для розеток/);
+  assert.deepEqual(
+    kbActive.inline_keyboard[8].map((b) => b.callback_data),
+    ["cb:ef_quiet", "cb:ef_med", "cb:ef_turbo"]
+  );
   assert.equal(kbActive.inline_keyboard[9][0].callback_data, "cb:ef_night_ac");
   assert.equal(kbActive.inline_keyboard[10][0].callback_data, "cb:toggle_economy");
   assert.equal(kbActive.inline_keyboard[11][0].text, "🤖 Авто-режим: ВКЛ");
