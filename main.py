@@ -30,6 +30,7 @@ from notifier import (
     build_tg_channel_alert_message,
     build_tomorrow_schedule_message,
     build_voltage_alert_message,
+    resolve_effective_grid,
     send_telegram_message,
     sync_dashboard_and_title,
 )
@@ -271,7 +272,7 @@ def main() -> int:
 
     # 1. EcoFlow check when EcoFlow credentials are configured
     if cfg.ecoflow_active:
-        eco_data = EcoFlowClient(cfg).fetch_status()
+        eco_data = EcoFlowClient(cfg, state=state).fetch_status()
         eco_state = state["ecoflow"]
         prev_grid = eco_state.get("grid_status")
         curr_grid = eco_data.get("grid_status", "offline")
@@ -305,9 +306,19 @@ def main() -> int:
                 eco_state["warned_low_30"] = False
                 eco_state["warned_low_23"] = False
 
-            eco_state["grid_status"] = curr_grid
+            if curr_grid in ("on", "off"):
+                eco_state["grid_status"] = curr_grid
+            elif prev_grid == "offline" or not prev_grid:
+                eco_state["grid_status"] = curr_grid
             if eco_data.get("soc") is not None:
                 eco_state["last_soc"] = eco_data["soc"]
+            eco_ctrl_st = eco_state.setdefault("auto_ctrl", {})
+            if eco_data.get("max_chg_soc") is not None:
+                eco_ctrl_st["max_chg_soc"] = eco_data["max_chg_soc"]
+            if eco_data.get("ac_enabled") is not None:
+                eco_ctrl_st["ac_enabled"] = eco_data["ac_enabled"]
+            if eco_data.get("slow_chg_watts") is not None:
+                eco_ctrl_st["ac_chg_watts"] = eco_data["slow_chg_watts"]
 
             # Voltage quality monitor when grid 220V is ON
             vol = eco_data.get("ac_in_vol_v")
@@ -438,12 +449,18 @@ def main() -> int:
     )
     boundary_due = _is_slot_boundary_due(dtek_cache, last_dtek_ts, now_kyiv)
 
+    station_sees_new_off = state.get("effective_grid_status") == "on" and bool(
+        (eco_data and eco_data.get("grid_status") == "off")
+        or (ouk_data and ouk_data.get("grid_status") == "off")
+    )
+
     need_dtek = bool(
         args.force_report
         or args.force_dtek
         or dtek_cache is None
         or eco_transition_to_off
         or ouk_transition_to_off
+        or station_sees_new_off
         or tg_alerts
         or cached_upcoming is not None
         or approaching_warned
@@ -542,10 +559,19 @@ def main() -> int:
             notify_change, diff_old_slots = should_notify_dtek_change(
                 mode, dtek_cache, dtek_fresh, prev_sig, new_sig
             )
+            fresh_eff = resolve_effective_grid(mode, dtek_fresh, eco_data, ouk_data)
+            prev_eff_for_dtek = state.get("effective_grid_status")
+            will_emit_grid_alert = (
+                prev_eff_for_dtek in ("on", "off")
+                and fresh_eff in ("on", "off")
+                and fresh_eff != prev_eff_for_dtek
+            ) or eco_transition_to_off or ouk_transition_to_off
+            slots_really_changed = _norm_slots((dtek_cache or {}).get("schedule_today")) != _norm_slots(
+                dtek_fresh.get("schedule_today")
+            )
             if (
                 notify_change
-                and not eco_transition_to_off
-                and not ouk_transition_to_off
+                and (slots_really_changed or not will_emit_grid_alert)
                 and not args.force_report
             ):
                 curr_dtek_status = dtek_fresh.get("status")
@@ -571,42 +597,87 @@ def main() -> int:
             state["dtek_cache"] = dtek_fresh
             dtek_cache = dtek_fresh
 
-    # Heal OUKITEL idle ("unknown") baseline & stale active_outage_message_id when DTEK confirms light is ON
-    curr_dtek_st = (dtek_cache or {}).get("status")
-    if ouk_data and ouk_data.get("grid_status") == "unknown" and curr_dtek_st == "on":
-        state["oukitel"]["grid_status"] = "on"
-        state["oukitel"]["outage_started_ts"] = None
+    # 4. Unified Effective Grid State & Outage/Restoration Notifications
+    curr_effective_grid = resolve_effective_grid(mode, dtek_cache, eco_data, ouk_data)
+    prev_effective_grid = state.get("effective_grid_status")
 
-    any_station_off = bool(
-        (eco_data and eco_data.get("grid_status") == "off")
-        or (ouk_data and ouk_data.get("grid_status") == "off")
-    )
-    if curr_dtek_st == "on" and not any_station_off and not eco_transition_to_off and not ouk_transition_to_off:
-        state["active_outage_message_id"] = None
+    # Sync idle ("unknown") stations to confirmed effective grid state
+    if eco_data and eco_data.get("grid_status") == "unknown" and curr_effective_grid in ("on", "off"):
+        state["ecoflow"]["grid_status"] = curr_effective_grid
+        if curr_effective_grid == "on":
+            state["ecoflow"]["outage_started_ts"] = None
+    if ouk_data and ouk_data.get("grid_status") == "unknown" and curr_effective_grid in ("on", "off"):
+        state["oukitel"]["grid_status"] = curr_effective_grid
+        if curr_effective_grid == "on":
+            state["oukitel"]["outage_started_ts"] = None
 
-    # 4. HYBRID real grid transitions
-    emit_grid_off = eco_transition_to_off or (
-        ouk_transition_to_off and not (eco_data and eco_data.get("grid_status") == "on")
-    )
-    emit_grid_on = eco_transition_to_on or (
-        ouk_transition_to_on and not (eco_data and eco_data.get("grid_status") == "off")
-    )
-    if emit_grid_off and (eco_data is not None or ouk_data is not None):
+    emit_grid_off = False
+    emit_grid_on = False
+    if prev_effective_grid is None:
+        # Seamless migration: initialize baseline without false 15h restoration from stale state
+        if curr_effective_grid == "off" and (eco_transition_to_off or ouk_transition_to_off):
+            emit_grid_off = True
+        elif curr_effective_grid in ("on", "off"):
+            state["effective_grid_status"] = curr_effective_grid
+            if curr_effective_grid == "on":
+                state["effective_outage_started_ts"] = None
+                state["active_outage_message_id"] = None
+                state["ecoflow"]["outage_started_ts"] = None
+                state.setdefault("oukitel", {})["outage_started_ts"] = None
+            else:
+                existing_ts = (
+                    state["ecoflow"].get("outage_started_ts")
+                    or state.get("oukitel", {}).get("outage_started_ts")
+                    or now_ts
+                )
+                state["effective_outage_started_ts"] = existing_ts
+    elif prev_effective_grid == "on" and curr_effective_grid == "off":
+        emit_grid_off = True
+    elif prev_effective_grid == "off" and curr_effective_grid == "on":
+        emit_grid_on = True
+
+    if emit_grid_off:
+        state["effective_grid_status"] = "off"
+        state["effective_outage_started_ts"] = now_ts
+        state["ecoflow"]["warned_low_30"] = False
+        state["ecoflow"]["warned_low_23"] = False
+        state.setdefault("oukitel", {})["warned_low_30"] = False
+        state["oukitel"]["warned_low_23"] = False
         stats["outages_count"] = int(stats.get("outages_count") or 0) + 1
-        msg_id = _notify(
-            build_grid_off_message(dtek_cache, eco_data, ouk=ouk_data),
-            reply_to=state.get("active_outage_message_id"),
-        )
-        if state.get("active_outage_message_id") is None and msg_id is not None:
-            state["active_outage_message_id"] = msg_id
-    elif emit_grid_on and (eco_data is not None or ouk_data is not None):
-        dur_min = eco_outage_duration_min if eco_transition_to_on else ouk_outage_duration_min
+        if not args.force_report:
+            msg_id = _notify(
+                build_grid_off_message(dtek_cache, eco_data, ouk=ouk_data),
+                reply_to=state.get("active_outage_message_id"),
+            )
+            if state.get("active_outage_message_id") is None and msg_id is not None:
+                state["active_outage_message_id"] = msg_id
+    elif emit_grid_on:
+        dur_min: int | None = None
+        eff_started = state.get("effective_outage_started_ts")
+        if eff_started:
+            try:
+                dur_min = max(1, int(round((now_ts - float(eff_started)) / 60.0)))
+            except (TypeError, ValueError):
+                dur_min = None
+        if dur_min is None:
+            dur_min = eco_outage_duration_min or ouk_outage_duration_min
         if dur_min:
             stats["outage_minutes"] = int(stats.get("outage_minutes") or 0) + int(dur_min)
-        _notify(
-            build_grid_on_message(dur_min, dtek_cache, eco_data, ouk=ouk_data),
-            reply_to=state.get("active_outage_message_id"),
-        )
+        state["effective_grid_status"] = "on"
+        state["effective_outage_started_ts"] = None
+        state["ecoflow"]["outage_started_ts"] = None
+        state["ecoflow"]["warned_low_30"] = False
+        state["ecoflow"]["warned_low_23"] = False
+        state.setdefault("oukitel", {})["outage_started_ts"] = None
+        state["oukitel"]["warned_low_30"] = False
+        state["oukitel"]["warned_low_23"] = False
+        if not args.force_report:
+            _notify(
+                build_grid_on_message(dur_min, dtek_cache, eco_data, ouk=ouk_data),
+                reply_to=state.get("active_outage_message_id"),
+            )
+        state["active_outage_message_id"] = None
+    elif curr_effective_grid == "on":
         state["active_outage_message_id"] = None
 
     # Refresh worker-owned flags if DTEK Playwright took noticeable time

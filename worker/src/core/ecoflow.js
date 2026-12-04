@@ -185,6 +185,8 @@ function emptyOfflineEco(apiOk) {
     max_chg_soc: null,
     slow_chg_watts: null,
     ac_enabled: null,
+    xboost_enabled: null,
+    car_state: null,
     watts_in: null,
     watts_out: null,
     ac_in_vol_v: null,
@@ -195,7 +197,176 @@ function emptyOfflineEco(apiOk) {
   };
 }
 
-export async function fetchEcoFlowStatus(cfg, fetchFn = fetch) {
+export function parseEcoFlowQuota(data, fallbackChgWatts = null) {
+  const flat = flattenParams(data);
+  const acRaw = pickNumeric(flat, ["inv.acInVol", "acInVol"], "acInVol");
+  const freqRaw = pickNumeric(flat, ["inv.acInFreq", "acInFreq"], "acInFreq");
+  const socRaw = pickNumeric(
+    flat,
+    ["pd.soc", "bms_bmsStatus.soc", "bms_emsStatus.lcdShowSoc", "bmsMaster.soc", "soc"],
+    "soc"
+  );
+  const minDsgRaw = pickNumeric(flat, ["bms_emsStatus.minDsgSoc", "minDsgSoc"], "minDsgSoc");
+  let maxChgRaw = pickNumeric(
+    flat,
+    ["bms_emsStatus.maxChargeSoc", "bms_emsStatus.maxChgSoc", "maxChargeSoc", "maxChgSoc"],
+    "maxChargeSoc"
+  );
+  if (maxChgRaw === null) {
+    maxChgRaw = pickNumeric(flat, ["bms_emsStatus.maxChgSoc", "maxChgSoc"], "maxChgSoc");
+  }
+
+  let slowChgRaw = pickNumeric(
+    flat,
+    ["mppt.cfgChgWatts", "inv.slowChgWatts", "inv.FastChgWatts", "cfgChgWatts", "slowChgWatts"],
+    "cfgChgWatts"
+  );
+  if (slowChgRaw === null) {
+    slowChgRaw = pickNumeric(flat, ["inv.slowChgWatts", "slowChgWatts"], "slowChgWatts");
+  }
+
+  const acEnabledRaw = pickNumeric(
+    flat,
+    ["mppt.cfgAcEnabled", "inv.cfgAcEnabled", "pd.acEnabled", "acEnabled"],
+    "cfgAcEnabled"
+  );
+  const xboostRaw = pickNumeric(
+    flat,
+    ["mppt.cfgAcXboost", "inv.cfgAcXboost", "cfgAcXboost"],
+    "cfgAcXboost"
+  );
+  const carStateRaw = pickNumeric(flat, ["pd.carState", "mppt.carState", "carState"], "carState");
+
+  const wattsInSum = pickNumeric(flat, ["pd.wattsInSum", "wattsInSum"], "wattsInSum");
+  const invIn = toFloat(flat["inv.inputWatts"]);
+  const solarIn = toFloat(flat["mppt.inWatts"]);
+  const typecIn = toFloat(flat["pd.typecChaWatts"]);
+
+  const inParts = [invIn, solarIn, typecIn].filter((x) => x !== null);
+  const compIn = inParts.length > 0 ? inParts.reduce((a, b) => a + b, 0) : null;
+  const wattsInRaw =
+    wattsInSum !== null && compIn !== null
+      ? Math.max(wattsInSum, compIn)
+      : wattsInSum !== null
+        ? wattsInSum
+        : compIn;
+
+  const acWattsIn =
+    invIn !== null
+      ? invIn
+      : wattsInSum !== null
+        ? Math.max(0, wattsInSum - (solarIn ?? 0) - (typecIn ?? 0))
+        : null;
+
+  const wattsOutSum = pickNumeric(flat, ["pd.wattsOutSum", "wattsOutSum"], "wattsOutSum");
+  const invOut = toFloat(flat["inv.outputWatts"]);
+  const carW = toFloat(flat["pd.carWatts"]);
+  const usb1W = toFloat(flat["pd.usb1Watts"]);
+  const usb2W = toFloat(flat["pd.usb2Watts"]);
+  const tc1W = toFloat(flat["pd.typec1Watts"]);
+  const tc2W = toFloat(flat["pd.typec2Watts"]);
+  const outParts = [invOut, carW, usb1W, usb2W, tc1W, tc2W].filter((x) => x !== null);
+  const portsOut = outParts.length > 0 ? outParts.reduce((a, b) => a + b, 0) : null;
+  const wattsOutRaw =
+    wattsOutSum !== null || portsOut !== null
+      ? Math.max(wattsOutSum ?? 0, portsOut ?? 0)
+      : null;
+
+  const chgRem = pickNumeric(
+    flat,
+    ["bms_emsStatus.chgRemainTime", "pd.chgRemainTime", "chgRemainTime"],
+    "chgRemainTime"
+  );
+  const dsgRem = pickNumeric(
+    flat,
+    ["bms_emsStatus.dsgRemainTime", "pd.dsgRemainTime", "dsgRemainTime"],
+    "dsgRemainTime"
+  );
+  const pdRem = pickNumeric(
+    flat,
+    ["pd.remainTime", "bms_bmsStatus.remainTime", "remainTime"],
+    "remainTime"
+  );
+
+  const validMin = (val) => {
+    if (val === null) return null;
+    const iv = Math.round(val);
+    return iv > 0 && iv < 5940 ? iv : null;
+  };
+
+  const validChg = validMin(chgRem);
+  const validDsg = validMin(dsgRem);
+  const validPd = validMin(pdRem);
+
+  let gridStatus = "unknown";
+  let acInVolV = null;
+  if (acRaw !== null) {
+    if (acRaw > 1000) {
+      gridStatus = acRaw > 50000 ? "on" : "off";
+      acInVolV = Math.round((acRaw / 1000) * 10) / 10;
+    } else {
+      gridStatus = acRaw > 50 ? "on" : "off";
+      acInVolV = Math.round(acRaw * 10) / 10;
+    }
+  } else if (freqRaw !== null) {
+    gridStatus = freqRaw > 10 ? "on" : "off";
+  } else if ((acWattsIn ?? 0) > 2) {
+    gridStatus = "on";
+  } else {
+    const acLoadNoBypass = invOut !== null && invOut > 5;
+    const bmsDischarging = validDsg !== null;
+    const belowTarget =
+      socRaw !== null && maxChgRaw !== null && socRaw <= maxChgRaw - 4;
+    const heavyLoad = wattsOutRaw !== null && wattsOutRaw > 15;
+    gridStatus = acLoadNoBypass || bmsDischarging || belowTarget || heavyLoad ? "off" : "unknown";
+  }
+
+  let acInFreqHz = null;
+  if (freqRaw !== null && freqRaw > 0) {
+    acInFreqHz =
+      freqRaw > 100 ? Math.round((freqRaw / 10) * 10) / 10 : Math.round(freqRaw * 10) / 10;
+  }
+
+  const remainMinutes =
+    gridStatus === "on"
+      ? validChg ?? validPd
+      : gridStatus === "off"
+        ? validDsg ?? validPd
+        : null;
+
+  const resolvedChgWatts =
+    slowChgRaw !== null
+      ? Math.round(slowChgRaw)
+      : fallbackChgWatts !== null && fallbackChgWatts !== undefined
+        ? Math.round(Number(fallbackChgWatts))
+        : null;
+
+  const tempVal = pickNumeric(
+    flat,
+    ["bms_bmsStatus.temp", "bmsMaster.temp", "inv.outTemp", "mppt.outTemp", "pd.carTemp", "temp"],
+    "temp"
+  );
+
+  return {
+    grid_status: gridStatus,
+    soc: socRaw !== null ? Math.round(socRaw) : null,
+    min_dsg_soc: minDsgRaw !== null ? Math.round(minDsgRaw) : 20,
+    max_chg_soc: maxChgRaw !== null ? Math.round(maxChgRaw) : null,
+    slow_chg_watts: resolvedChgWatts,
+    ac_enabled: acEnabledRaw !== null ? Math.round(acEnabledRaw) : null,
+    xboost_enabled: xboostRaw !== null ? Math.round(xboostRaw) : null,
+    car_state: carStateRaw !== null ? Math.round(carStateRaw) : null,
+    watts_in: wattsInRaw !== null ? Math.round(wattsInRaw) : null,
+    watts_out: wattsOutRaw !== null ? Math.round(wattsOutRaw) : null,
+    ac_in_vol_v: acInVolV,
+    ac_in_freq_hz: acInFreqHz,
+    remain_minutes: remainMinutes,
+    temp_c: tempVal !== null && tempVal >= -20 && tempVal <= 120 ? Math.round(tempVal) : null,
+    api_ok: true,
+  };
+}
+
+export async function fetchEcoFlowStatus(cfg, fetchFn = fetch, state = null) {
   if (!cfg.ecoflowActive) {
     return emptyOfflineEco(false);
   }
@@ -231,87 +402,8 @@ export async function fetchEcoFlowStatus(cfg, fetchFn = fetch) {
       return emptyOfflineEco(true);
     }
 
-    const flat = flattenParams(data);
-    const acRaw = pickNumeric(flat, ["inv.acInVol", "acInVol"], "acInVol");
-    const freqRaw = pickNumeric(flat, ["inv.acInFreq", "acInFreq"], "acInFreq");
-    const socRaw = pickNumeric(
-      flat,
-      ["pd.soc", "bms_bmsStatus.soc", "bms_emsStatus.lcdShowSoc", "soc"],
-      "soc"
-    );
-    const minDsgRaw = pickNumeric(flat, ["bms_emsStatus.minDsgSoc", "minDsgSoc"], "minDsgSoc");
-    const maxChgRaw = pickNumeric(flat, ["bms_emsStatus.maxChgSoc", "maxChgSoc"], "maxChgSoc");
-    const slowChgRaw = pickNumeric(flat, ["inv.slowChgWatts", "slowChgWatts"], "slowChgWatts");
-    const acEnabledRaw = pickNumeric(
-      flat,
-      ["inv.cfgAcEnabled", "pd.acEnabled", "acEnabled"],
-      "cfgAcEnabled"
-    );
-    const wattsInRaw = pickNumeric(flat, ["pd.wattsInSum", "wattsInSum"], "wattsInSum");
-    const wattsOutRaw = pickNumeric(flat, ["pd.wattsOutSum", "wattsOutSum"], "wattsOutSum");
-
-    const chgRem = pickNumeric(
-      flat,
-      ["bms_emsStatus.chgRemainTime", "pd.chgRemainTime", "chgRemainTime"],
-      "chgRemainTime"
-    );
-    const dsgRem = pickNumeric(
-      flat,
-      ["bms_emsStatus.dsgRemainTime", "pd.dsgRemainTime", "dsgRemainTime"],
-      "dsgRemainTime"
-    );
-    const pdRem = pickNumeric(flat, ["pd.remainTime", "remainTime"], "remainTime");
-
-    let has220v = false;
-    let acInVolV = null;
-    if (acRaw !== null) {
-      if (acRaw > 1000) {
-        has220v = acRaw > 50000;
-        acInVolV = Math.round((acRaw / 1000) * 10) / 10;
-      } else {
-        has220v = acRaw > 50;
-        acInVolV = Math.round(acRaw * 10) / 10;
-      }
-    } else if (freqRaw !== null) {
-      has220v = freqRaw > 10;
-    } else {
-      has220v = (wattsInRaw ?? 0) > 0;
-    }
-
-    let acInFreqHz = null;
-    if (freqRaw !== null && freqRaw > 0) {
-      acInFreqHz =
-        freqRaw > 100 ? Math.round((freqRaw / 10) * 10) / 10 : Math.round(freqRaw * 10) / 10;
-    }
-
-    const validMin = (val) => {
-      if (val === null) return null;
-      const iv = Math.round(val);
-      return iv > 0 && iv < 5999 ? iv : null;
-    };
-
-    const remainMinutes = has220v
-      ? validMin(chgRem) ?? validMin(pdRem)
-      : validMin(dsgRem) ?? validMin(pdRem);
-
-    return {
-      grid_status: has220v ? "on" : "off",
-      soc: socRaw !== null ? Math.round(socRaw) : null,
-      min_dsg_soc: minDsgRaw !== null ? Math.round(minDsgRaw) : 20,
-      max_chg_soc: maxChgRaw !== null ? Math.round(maxChgRaw) : null,
-      slow_chg_watts: slowChgRaw !== null ? Math.round(slowChgRaw) : null,
-      ac_enabled: acEnabledRaw !== null ? Math.round(acEnabledRaw) : null,
-      watts_in: wattsInRaw !== null ? Math.round(wattsInRaw) : null,
-      watts_out: wattsOutRaw !== null ? Math.round(wattsOutRaw) : null,
-      ac_in_vol_v: acInVolV,
-      ac_in_freq_hz: acInFreqHz,
-      remain_minutes: remainMinutes,
-      temp_c: (() => {
-        const t = pickNumeric(flat, ["bms_bmsStatus.temp", "pd.carTemp", "inv.outTemp", "temp"], "temp");
-        return t !== null && t >= -20 && t <= 120 ? Math.round(t) : null;
-      })(),
-      api_ok: true,
-    };
+    const fallbackWatts = state?.ecoflow?.auto_ctrl?.ac_chg_watts ?? null;
+    return parseEcoFlowQuota(data, fallbackWatts);
   } catch {
     return emptyOfflineEco(false);
   }
@@ -323,23 +415,23 @@ function cmdId() {
   return 100000 + (arr[0] % 900000);
 }
 
-export async function setEcoFlowAcChargeWatts(cfg, watts, fetchFn = fetch) {
+export async function setEcoFlowAcChargeWatts(cfg, watts, fetchFn = fetch, pauseFlag = 0) {
   if (!cfg.ecoflowActive) {
     return { ok: false, error: "EcoFlow не подключена" };
   }
   if (!cfg.ecoflowAutoControl) {
     return { ok: false, error: "Управление EcoFlow отключено (ECOFLOW_AUTO_CONTROL=false)" };
   }
+  const clampedWatts = Math.max(100, Math.min(940, Math.round(Number(watts))));
   const payload = {
     id: cmdId(),
     version: "1.0",
     sn: cfg.ecoflowSn,
-    moduleType: 3,
+    moduleType: 5,
     operateType: "acChgCfg",
     params: {
-      slowChgWatts: Number(watts),
-      fastChgWatts: cfg.ecoflowTurboWatts,
-      chgPauseFlag: 0,
+      chgWatts: clampedWatts,
+      chgPauseFlag: pauseFlag ? 1 : 0,
     },
   };
   try {
@@ -351,7 +443,7 @@ export async function setEcoFlowAcChargeWatts(cfg, watts, fetchFn = fetch) {
       fetchFn
     );
     if (String(res?.code ?? "") === "0") {
-      return { ok: true };
+      return { ok: true, watts: clampedWatts };
     }
     return { ok: false, error: redactText(res?.message || `code ${res?.code}`, cfg) };
   } catch (err) {
@@ -366,7 +458,7 @@ export async function setEcoFlowMaxChgSoc(cfg, maxChgSoc, fetchFn = fetch) {
   if (!cfg.ecoflowAutoControl) {
     return { ok: false, error: "Управление EcoFlow отключено (ECOFLOW_AUTO_CONTROL=false)" };
   }
-  const clamped = Math.max(30, Math.min(100, Math.round(Number(maxChgSoc))));
+  const clamped = Math.max(50, Math.min(100, Math.round(Number(maxChgSoc))));
   const payload = {
     id: cmdId(),
     version: "1.0",
@@ -410,6 +502,9 @@ export async function setEcoFlowAcEnabled(cfg, enabled, fetchFn = fetch) {
     operateType: "acOutCfg",
     params: {
       enabled: target,
+      out_voltage: -1,
+      out_freq: 255,
+      xboost: 255,
     },
   };
   try {

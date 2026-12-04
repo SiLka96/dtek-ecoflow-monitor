@@ -25,6 +25,8 @@ def default_state() -> dict[str, Any]:
         "last_chat_title": None,
         "last_title_status": None,
         "last_title_soc": None,
+        "effective_grid_status": None,
+        "effective_outage_started_ts": None,
         "active_outage_message_id": None,
         "last_dtek_tg_post_id": None,
         "auto_control_paused": False,
@@ -52,12 +54,14 @@ def default_state() -> dict[str, Any]:
             "voltage_anomaly": False,
             "auto_ctrl": {
                 "ac_chg_watts": None,
+                "chg_pause_flag": 0,
                 "max_chg_soc": None,
                 "ac_enabled": None,
                 "ac_timer_off_at": None,
                 "night_ac_off": False,
                 "night_ac_auto_off": False,
                 "night_ac_applied_date": None,
+                "survival_ac_auto_off": False,
             },
         },
         "oukitel": {

@@ -68,6 +68,11 @@ def plan_ecoflow_actions(
         return []
 
     grid_status = eco.get("grid_status")
+    dtek_status = ((state or {}).get("dtek_cache") or {}).get("status") if isinstance(state, dict) else None
+    grid_allows_charge = grid_status == "on" or (grid_status == "unknown" and dtek_status in ("on", None))
+    grid_effectively_off = grid_status == "off" or (
+        grid_status == "unknown" and dtek_status in ("stabilization", "planned", "emergency", "outage")
+    )
     soc = eco.get("soc")
     min_dsg = int(eco.get("min_dsg_soc") or 20)
     next_outage_min = _minutes_until_next_outage(slots_with_dt, now_kyiv)
@@ -79,7 +84,7 @@ def plan_ecoflow_actions(
 
     actions: list[dict[str, Any]] = []
 
-    # Rule 3: Dynamic maxChgSoc (Economy 23-06 OR normal pre-outage 85%/100%)
+    # Rule 3: Dynamic maxChgSoc (RIVER 2 Pro valid range: 50..100%)
     target_max_soc: int | None = None
     max_soc_reason = ""
     if economy_mode:
@@ -90,45 +95,55 @@ def plan_ecoflow_actions(
             target_max_soc = 60
             max_soc_reason = "экономия: дозаряд <60% перед отключением"
         else:
-            target_max_soc = max(30, min_dsg)
+            target_max_soc = max(50, min_dsg)
             max_soc_reason = "экономия: заряд только 23:00–06:00"
-    elif next_outage_min is not None and next_outage_min <= 120.0:
+    elif is_emergency or (next_outage_min is not None and next_outage_min <= 180.0):
         target_max_soc = 100
-        max_soc_reason = "до отключения ≤2 ч"
+        max_soc_reason = "экстренная готовность" if is_emergency else "до отключения ≤3 ч"
     elif next_outage_min is None or next_outage_min > 720.0:
         target_max_soc = 85
         max_soc_reason = "нет отключений ближайшие 12 ч"
 
     current_max_soc = eco.get("max_chg_soc") if eco.get("max_chg_soc") is not None else auto_state.get("max_chg_soc")
     if target_max_soc is not None and current_max_soc != target_max_soc:
+        clamped_max_soc = max(50, min(100, int(target_max_soc)))
         actions.append({
             "kind": "max_chg_soc",
             "state_key": "max_chg_soc",
-            "state_val": target_max_soc,
+            "state_val": clamped_max_soc,
             "payload": {
                 "id": random.randint(100000, 999999),
                 "version": "1.0",
                 "sn": cfg.ecoflow_sn,
                 "moduleType": 2,
                 "operateType": "upsConfig",
-                "params": {"maxChgSoc": target_max_soc},
+                "params": {"maxChgSoc": clamped_max_soc},
             },
-            "desc_ru": f"⚙️ EcoFlow: лимит заряда {target_max_soc}% ({max_soc_reason})",
+            "desc_ru": f"⚙️ EcoFlow: лимит заряда {clamped_max_soc}% ({max_soc_reason})",
         })
 
-    # Rules 1 & 2: AC charging power (only relevant when grid 220V is present)
+    # Rules 1 & 2: AC charging power (RIVER 2 Pro moduleType=5 acChgCfg chgWatts)
     temp_c = eco.get("temp_c")
     is_overheated = temp_c is not None and int(temp_c) >= 45
-    if grid_status == "on" and soc is not None:
+    if grid_allows_charge and soc is not None:
         target_watts: int | None = None
         watts_reason = ""
+        chg_pause_flag = 0
 
         if is_overheated:
             target_watts = cfg.ecoflow_night_watts
             watts_reason = f"защита от перегрева {int(temp_c)}°C"
-        elif economy_mode and not in_night_tariff and int(soc) < 60 and (outage_soon or is_emergency):
+        elif economy_mode and not in_night_tariff:
+            if int(soc) < 60 and (outage_soon or is_emergency):
+                target_watts = cfg.ecoflow_turbo_watts
+                watts_reason = "экономия: дозаряд <60% перед отключением"
+            else:
+                target_watts = cfg.ecoflow_quiet_watts
+                chg_pause_flag = 1
+                watts_reason = "экономия: пауза до 23:00"
+        elif is_emergency and int(soc) < 90:
             target_watts = cfg.ecoflow_turbo_watts
-            watts_reason = "экономия: дозаряд <60% перед отключением"
+            watts_reason = "экстренная готовность"
         elif next_outage_min is not None and 0 < next_outage_min <= 90.0 and soc < 85:
             target_watts = cfg.ecoflow_turbo_watts
             watts_reason = "турбо перед отключением"
@@ -156,25 +171,30 @@ def plan_ecoflow_actions(
             watts_reason = "тихая зарядка"
 
         current_watts = eco.get("slow_chg_watts") if eco.get("slow_chg_watts") is not None else auto_state.get("ac_chg_watts")
-        if target_watts is not None and current_watts != target_watts:
+        current_pause = int(auto_state.get("chg_pause_flag") or 0)
+        if target_watts is not None and (current_watts != target_watts or current_pause != chg_pause_flag):
             actions.append({
                 "kind": "ac_chg_watts",
                 "state_key": "ac_chg_watts",
                 "state_val": target_watts,
+                "chg_pause_flag": chg_pause_flag,
                 "is_thermal_guard": is_overheated,
                 "payload": {
                     "id": random.randint(100000, 999999),
                     "version": "1.0",
                     "sn": cfg.ecoflow_sn,
-                    "moduleType": 3,
+                    "moduleType": 5,
                     "operateType": "acChgCfg",
                     "params": {
-                        "slowChgWatts": target_watts,
-                        "fastChgWatts": cfg.ecoflow_turbo_watts,
-                        "chgPauseFlag": 0,
+                        "chgWatts": target_watts,
+                        "chgPauseFlag": chg_pause_flag,
                     },
                 },
-                "desc_ru": f"⚙️ EcoFlow: AC-зарядка {target_watts} Вт ({watts_reason})",
+                "desc_ru": (
+                    f"💸 EcoFlow: зарядка на паузе ({watts_reason})"
+                    if chg_pause_flag == 1
+                    else f"⚙️ EcoFlow: AC-зарядка {target_watts} Вт ({watts_reason})"
+                ),
             })
 
     # Rule 4: Survival mode + 2h AC timer + Per-station Night AC inverter OFF (00:00-09:00; DC remains untouched)
@@ -198,11 +218,14 @@ def plan_ecoflow_actions(
     ac_reason = ""
     mark_night_auto_off = False
     clear_night_auto_off = False
+    mark_survival_auto_off = False
+    clear_survival_auto_off = False
 
-    if cfg.ecoflow_survival_ac_off and soc is not None and grid_status == "off" and soc <= min_dsg + 10:
-        if current_ac != 0:
+    if cfg.ecoflow_survival_ac_off and soc is not None and grid_effectively_off and soc <= min_dsg + 10:
+        if current_ac == 1:
             target_ac = 0
             ac_reason = "режим выживания роутера (DC работает)"
+            mark_survival_auto_off = True
     elif ac_timer_expired:
         auto_state["ac_timer_off_at"] = None
         if current_ac != 0:
@@ -220,13 +243,22 @@ def plan_ecoflow_actions(
         if current_ac == 0:
             target_ac = 1
             ac_reason = "окончание ночного режима 09:00"
-    elif cfg.ecoflow_survival_ac_off and grid_status == "on" and current_ac == 0 and not ac_timer_active:
-        target_ac = 1
-        ac_reason = "восстановление AC-розеток при появлении сети"
+    elif (
+        cfg.ecoflow_survival_ac_off
+        and grid_allows_charge
+        and auto_state.get("survival_ac_auto_off")
+        and not ac_timer_active
+    ):
+        clear_survival_auto_off = True
+        if current_ac == 0:
+            target_ac = 1
+            ac_reason = "восстановление AC-розеток после режима выживания"
 
     if clear_night_auto_off:
         auto_state["night_ac_auto_off"] = False
         auto_state["night_ac_applied_date"] = None
+    if clear_survival_auto_off:
+        auto_state["survival_ac_auto_off"] = False
 
     if target_ac is not None and current_ac != target_ac:
         actions.append({
@@ -234,13 +266,19 @@ def plan_ecoflow_actions(
             "state_key": "ac_enabled",
             "state_val": target_ac,
             "set_night_auto_off": mark_night_auto_off,
+            "set_survival_auto_off": mark_survival_auto_off,
             "payload": {
                 "id": random.randint(100000, 999999),
                 "version": "1.0",
                 "sn": cfg.ecoflow_sn,
                 "moduleType": 5,
                 "operateType": "acOutCfg",
-                "params": {"enabled": target_ac},
+                "params": {
+                    "enabled": target_ac,
+                    "out_voltage": -1,
+                    "out_freq": 255,
+                    "xboost": 255,
+                },
             },
             "desc_ru": f"🌙 EcoFlow: розетки 220В {'ВКЛ' if target_ac == 1 else 'ВЫКЛ'} ({ac_reason})",
         })
@@ -303,8 +341,12 @@ def apply_ecoflow_actions(
             )
             if str(res.get("code", "")) == "0":
                 auto_state[act["state_key"]] = act["state_val"]
+                if "chg_pause_flag" in act:
+                    auto_state["chg_pause_flag"] = act["chg_pause_flag"]
                 if act.get("set_night_auto_off"):
                     auto_state["night_ac_auto_off"] = True
+                if act.get("set_survival_auto_off"):
+                    auto_state["survival_ac_auto_off"] = True
                 applied_notes.append(act["desc_ru"])
         except Exception:
             # Never crash monitoring run if an optional auto-control command fails

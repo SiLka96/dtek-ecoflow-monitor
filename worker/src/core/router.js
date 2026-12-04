@@ -43,7 +43,7 @@ function extractDualTitleSocs(title) {
 function prepareChatTitleAction(cfg, state, ecoData, oukData, fetchFn) {
   if (!cfg.autoChatTitle) return null;
   const voltageAnomaly = Boolean(state?.ecoflow?.voltage_anomaly);
-  const { title, statusKey, soc, dynamicSoc } = determineChatTitle(
+  const { title, statusKey, soc } = determineChatTitle(
     cfg,
     state?.dtek_cache || null,
     ecoData,
@@ -53,31 +53,46 @@ function prepareChatTitleAction(cfg, state, ecoData, oukData, fetchFn) {
   if (title === state.last_chat_title) return null;
 
   const statusChanged = statusKey !== state.last_title_status;
-  let socShifted =
-    dynamicSoc &&
-    soc !== null &&
-    soc !== undefined &&
-    (state.last_title_soc === null ||
-      state.last_title_soc === undefined ||
-      Math.abs(Number(soc) - Number(state.last_title_soc)) >= 5);
-
-  if (!socShifted && dynamicSoc) {
-    const prevPair = extractDualTitleSocs(state.last_chat_title);
-    const curPair = extractDualTitleSocs(title);
-    if (prevPair && curPair) {
-      for (let i = 0; i < 2; i++) {
-        if (
-          curPair[i] !== null &&
-          (prevPair[i] === null || Math.abs(curPair[i] - prevPair[i]) >= 5)
-        ) {
-          socShifted = true;
-          break;
-        }
-      }
+  let formatChanged = false;
+  if (typeof state.last_chat_title === "string") {
+    const lastHead = state.last_chat_title.split("|")[0].trim();
+    const newHead = title.split("|")[0].trim();
+    if (lastHead !== newHead || state.last_chat_title.includes("|") !== title.includes("|")) {
+      formatChanged = true;
     }
   }
 
-  if (state.last_chat_title !== null && !statusChanged && !socShifted) {
+  const prevPair = extractDualTitleSocs(state.last_chat_title);
+  const curPair = extractDualTitleSocs(title);
+  if (state.last_chat_title !== null && Boolean(prevPair) !== Boolean(curPair)) {
+    formatChanged = true;
+  }
+
+  let socShifted = false;
+  if (prevPair && curPair) {
+    for (let i = 0; i < 2; i++) {
+      if (
+        curPair[i] !== null &&
+        (prevPair[i] === null ||
+          Math.abs(curPair[i] - prevPair[i]) >= 5 ||
+          (curPair[i] === 100 && prevPair[i] !== 100))
+      ) {
+        socShifted = true;
+        break;
+      }
+    }
+  } else if (soc !== null && soc !== undefined) {
+    if (
+      state.last_title_soc === null ||
+      state.last_title_soc === undefined ||
+      Math.abs(Number(soc) - Number(state.last_title_soc)) >= 5 ||
+      (Number(soc) === 100 && Number(state.last_title_soc) !== 100)
+    ) {
+      socShifted = true;
+    }
+  }
+
+  if (state.last_chat_title !== null && !statusChanged && !formatChanged && !socShifted) {
     return null;
   }
 
@@ -90,8 +105,8 @@ function prepareChatTitleAction(cfg, state, ecoData, oukData, fetchFn) {
         state.last_title_status = statusKey;
         state.last_title_soc = soc;
         return true;
-      } catch {
-        // Ignore missing admin rights or 429 rate limits
+      } catch (err) {
+        console.warn(`[tg] setChatTitle skipped: ${redactText(err?.message || "error", cfg)}`);
         return false;
       }
     },
@@ -159,7 +174,7 @@ async function pollActiveStations(cfg, state, fetchFn) {
   let ecoData = null;
   let oukData = null;
   if (cfg.ecoflowActive) {
-    ecoData = await fetchEcoFlowStatus(cfg, fetchFn);
+    ecoData = await fetchEcoFlowStatus(cfg, fetchFn, state);
   }
   if (cfg.oukitelActive) {
     oukData = await fetchOukitelStatus(cfg, state, fetchFn);
@@ -169,8 +184,16 @@ async function pollActiveStations(cfg, state, fetchFn) {
 
 function applyStationSnapshotToState(state, ecoData, oukData) {
   if (ecoData && state.ecoflow) {
-    if (ecoData.grid_status && ecoData.grid_status !== "offline") {
+    if (ecoData.grid_status === "on" || ecoData.grid_status === "off") {
       state.ecoflow.grid_status = ecoData.grid_status;
+    } else if (ecoData.grid_status === "unknown") {
+      const prevEco = state.ecoflow.grid_status;
+      if (state.dtek_cache?.status === "on") {
+        state.ecoflow.grid_status = "on";
+        state.ecoflow.outage_started_ts = null;
+      } else if (!prevEco || prevEco === "offline") {
+        state.ecoflow.grid_status = "unknown";
+      }
     } else if (ecoData.api_ok && ecoData.grid_status === "offline") {
       state.ecoflow.offline_streak = Number(state.ecoflow.offline_streak || 0) + 1;
       if (state.ecoflow.offline_streak >= 2) {
@@ -288,21 +311,30 @@ async function handleChargePreset(cfg, modeName, fetchFn) {
       message: "⚠️ Управление EcoFlow отключено (ECOFLOW_AUTO_CONTROL=false).",
     };
   }
-  const watts = modeName === "turbo" ? cfg.ecoflowTurboWatts : cfg.ecoflowQuietWatts;
-  const cmdRes = await setEcoFlowAcChargeWatts(cfg, watts, fetchFn);
+  const watts =
+    modeName === "turbo"
+      ? cfg.ecoflowTurboWatts
+      : modeName === "med"
+        ? 500
+        : cfg.ecoflowQuietWatts;
+  const cmdRes = await setEcoFlowAcChargeWatts(cfg, watts, fetchFn, 0);
   if (!cmdRes.ok) {
     return { ok: false, message: `❌ EcoFlow отклонил команду: ${cmdRes.error}` };
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const ecoData = await fetchEcoFlowStatus(cfg, fetchFn);
   const preForOuk = await loadState(cfg, fetchFn);
+  const ecoData = await fetchEcoFlowStatus(cfg, fetchFn, preForOuk);
+  if (ecoData?.api_ok) {
+    ecoData.slow_chg_watts = watts;
+  }
   const oukData = cfg.oukitelActive ? await fetchOukitelStatus(cfg, preForOuk, fetchFn) : null;
   const { state } = await updateState(
     cfg,
     (s) => {
       applyStationSnapshotToState(s, ecoData, oukData);
       s.ecoflow.auto_ctrl.ac_chg_watts = watts;
+      s.ecoflow.auto_ctrl.chg_pause_flag = 0;
       s.manual_override = {
         mode: modeName,
         watts,
@@ -325,7 +357,7 @@ async function handleChargePreset(cfg, modeName, fetchFn) {
     );
   }
 
-  const icon = modeName === "turbo" ? "⚡" : "🌙";
+  const icon = modeName === "turbo" ? "⚡" : modeName === "med" ? "⚖️" : "🌙";
   return {
     ok: true,
     message: `${icon} EcoFlow: зарядка ${watts} Вт (ручной режим на 2 ч)`,
@@ -716,22 +748,38 @@ async function handleToggleEconomy(cfg, fetchFn) {
       const minDsg = Number(ecoData.min_dsg_soc || 20);
       const curMax = ecoData.max_chg_soc ?? pre.ecoflow?.auto_ctrl?.max_chg_soc;
       let targetMax = null;
+      let targetPause = null;
       if (nextEconomy) {
         const soc = ecoData.soc ?? pre.ecoflow?.last_soc;
         if (inNightTariff) {
           targetMax = 100;
+          targetPause = 0;
         } else if (soc !== null && soc !== undefined && Number(soc) < 60 && (outageSoon || isEmergency)) {
           targetMax = 60;
+          targetPause = 0;
           detailNote = "дозаряд <60% перед отключением";
         } else {
-          targetMax = Math.max(30, minDsg);
+          targetMax = Math.max(50, minDsg);
+          targetPause = 1;
         }
-      } else if (curMax !== null && curMax !== undefined && Number(curMax) < 85) {
-        targetMax = 85;
+      } else {
+        if (curMax !== null && curMax !== undefined && Number(curMax) < 85) {
+          targetMax = 85;
+        }
+        if (Number(pre.ecoflow?.auto_ctrl?.chg_pause_flag || 0) === 1) {
+          targetPause = 0;
+        }
       }
       if (targetMax !== null && targetMax !== curMax) {
         const res = await setEcoFlowMaxChgSoc(cfg, targetMax, fetchFn);
-        if (res.ok) nextEcoMax = targetMax;
+        if (res.ok) nextEcoMax = res.max_chg_soc;
+      }
+      if (targetPause !== null && targetPause !== Number(pre.ecoflow?.auto_ctrl?.chg_pause_flag || 0)) {
+        const w = pre.ecoflow?.auto_ctrl?.ac_chg_watts || cfg.ecoflowQuietWatts;
+        const pRes = await setEcoFlowAcChargeWatts(cfg, w, fetchFn, targetPause);
+        if (pRes.ok) {
+          pre._nextEcoPause = targetPause;
+        }
       }
     }
   }
@@ -743,6 +791,9 @@ async function handleToggleEconomy(cfg, fetchFn) {
       s.economy_mode = nextEconomy;
       if (nextOukLim !== null) s.oukitel.ac_chg_limit = nextOukLim;
       if (nextEcoMax !== null && s.ecoflow?.auto_ctrl) s.ecoflow.auto_ctrl.max_chg_soc = nextEcoMax;
+      if (pre._nextEcoPause !== undefined && s.ecoflow?.auto_ctrl) {
+        s.ecoflow.auto_ctrl.chg_pause_flag = pre._nextEcoPause;
+      }
     },
     fetchFn
   );
@@ -1186,8 +1237,8 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
     return;
   }
 
-  if (data === "cb:ef_turbo" || data === "cb:ef_quiet") {
-    const modeName = data === "cb:ef_turbo" ? "turbo" : "quiet";
+  if (data === "cb:ef_turbo" || data === "cb:ef_med" || data === "cb:ef_quiet") {
+    const modeName = data === "cb:ef_turbo" ? "turbo" : data === "cb:ef_med" ? "med" : "quiet";
     const res = await handleChargePreset(cfg, modeName, fetchFn);
     await answerCallbackQuery(cfg, cqId, res.message, !res.ok, fetchFn);
     return;

@@ -124,7 +124,42 @@ def _format_voltage_suffix(include_voltage: bool, vol: float | None, freq: float
     return f" · {vol:.0f} В"
 
 
-def format_ecoflow_line(eco: dict[str, Any] | None, include_voltage: bool = False) -> str:
+def resolve_effective_grid(
+    mode: str,
+    dtek: dict[str, Any] | None,
+    eco: dict[str, Any] | None = None,
+    ouk: dict[str, Any] | None = None,
+) -> str:
+    """
+    Unified 220V power-state resolver ("on" | "off" | "offline" | "unavailable").
+    1. Physical proof of 220V input on any station -> "on".
+    2. Physical proof of battery discharge on any station -> "off".
+    3. Stations idle/float ("unknown") or DTEK_ONLY -> DTEK live status.
+    """
+    if mode == "HYBRID":
+        if (eco and eco.get("grid_status") == "on") or (ouk and ouk.get("grid_status") == "on"):
+            return "on"
+        if (eco and eco.get("grid_status") == "off") or (ouk and ouk.get("grid_status") == "off"):
+            return "off"
+
+    dtek_status = (dtek or {}).get("status")
+    if dtek_status in ("stabilization", "planned", "emergency", "outage"):
+        return "off"
+    if dtek_status == "on":
+        return "on"
+
+    if mode == "HYBRID":
+        stations = [s for s in (eco, ouk) if s]
+        if stations and all(s.get("grid_status") == "offline" for s in stations):
+            return "offline"
+    return "unavailable"
+
+
+def format_ecoflow_line(
+    eco: dict[str, Any] | None,
+    include_voltage: bool = False,
+    effective_grid: str | None = None,
+) -> str:
     if not eco:
         return ""
     gs = eco.get("grid_status")
@@ -138,21 +173,33 @@ def format_ecoflow_line(eco: dict[str, Any] | None, include_voltage: bool = Fals
     rem = eco.get("remain_minutes")
     vol_str = _format_voltage_suffix(include_voltage, eco.get("ac_in_vol_v"), eco.get("ac_in_freq_hz"))
     ac_on = eco.get("ac_enabled")
+    car_on = eco.get("car_state")
+    max_soc = eco.get("max_chg_soc")
+    chg_w = eco.get("slow_chg_watts")
 
-    if gs == "off":
+    eff_gs = effective_grid if gs == "unknown" and effective_grid in ("on", "off") else gs
+    if eff_gs == "off":
         tail = f" · хватит ~{format_duration_minutes(rem)}" if rem is not None else ""
         head = f"🔋 <b>EcoFlow:</b> <b>{soc_str}</b> (от батареи{tail})"
+    elif eff_gs == "unknown":
+        head = f"🔋 <b>EcoFlow:</b> <b>{soc_str}</b> (ожидание)"
     else:
         head = f"🔋 <b>EcoFlow:</b> <b>{soc_str}</b> (от сети{vol_str})"
 
     details: list[str] = []
-    if gs != "off" and w_in is not None and w_in > 5:
+    if eff_gs != "off" and w_in is not None and w_in > 5:
         rem_chg = f" (~{format_duration_minutes(rem)})" if rem is not None else ""
         details.append(f"📥 зарядка {w_in} Вт{rem_chg}")
     if w_out is not None:
         details.append(f"📤 нагрузка {w_out} Вт")
     if ac_on is not None:
         details.append("220В: ВКЛ" if int(ac_on) == 1 else "220В: ВЫКЛ")
+    if car_on is not None and int(car_on) == 1:
+        details.append("12В роутер: ВКЛ")
+    if max_soc is not None:
+        details.append(f"лимит: {int(max_soc)}%")
+    if chg_w is not None and not (eff_gs != "off" and w_in is not None and w_in > 5):
+        details.append(f"заряд: {int(chg_w)} Вт")
     temp_c = eco.get("temp_c")
     if temp_c is not None:
         t_i = int(temp_c)
@@ -160,7 +207,11 @@ def format_ecoflow_line(eco: dict[str, Any] | None, include_voltage: bool = Fals
     return f"{head}\n└ {' · '.join(details)}" if details else head
 
 
-def format_oukitel_line(ouk: dict[str, Any] | None, include_voltage: bool = False) -> str:
+def format_oukitel_line(
+    ouk: dict[str, Any] | None,
+    include_voltage: bool = False,
+    effective_grid: str | None = None,
+) -> str:
     if not ouk:
         return ""
     gs = ouk.get("grid_status")
@@ -177,16 +228,17 @@ def format_oukitel_line(ouk: dict[str, Any] | None, include_voltage: bool = Fals
     dc_on = ouk.get("dc_enabled")
     chg_lim = ouk.get("ac_chg_limit")
 
-    if gs == "off":
+    eff_gs = effective_grid if gs == "unknown" and effective_grid in ("on", "off") else gs
+    if eff_gs == "off":
         tail = f" · хватит ~{format_duration_minutes(rem)}" if rem is not None else ""
         head = f"🔋 <b>OUKITEL:</b> <b>{soc_str}</b> (от батареи{tail})"
-    elif gs == "unknown":
+    elif gs == "unknown" and eff_gs != "on":
         head = f"🔋 <b>OUKITEL:</b> <b>{soc_str}</b> (ожидание · 0 Вт)"
     else:
         head = f"🔋 <b>OUKITEL:</b> <b>{soc_str}</b> (от сети{vol_str})"
 
     details: list[str] = []
-    if gs == "on" and w_in is not None and w_in > 5:
+    if eff_gs == "on" and w_in is not None and w_in > 5:
         rem_chg = f" (~{format_duration_minutes(rem)})" if rem is not None else ""
         details.append(f"📥 вход {w_in} Вт{rem_chg}")
     if w_out is not None and (gs != "unknown" or w_out > 0):
@@ -210,6 +262,10 @@ def _pick_primary_station(eco: dict[str, Any] | None, ouk: dict[str, Any] | None
         return eco
     if ouk and ouk.get("grid_status") in ("on", "off"):
         return ouk
+    if eco and eco.get("grid_status") != "offline":
+        return eco
+    if ouk and ouk.get("grid_status") != "offline":
+        return ouk
     return eco or ouk
 
 
@@ -217,12 +273,13 @@ def _format_station_lines(
     eco: dict[str, Any] | None,
     ouk: dict[str, Any] | None,
     include_voltage: bool = False,
+    effective_grid: str | None = None,
 ) -> list[str]:
     lines: list[str] = []
-    eco_line = format_ecoflow_line(eco, include_voltage=include_voltage)
+    eco_line = format_ecoflow_line(eco, include_voltage=include_voltage, effective_grid=effective_grid)
     if eco_line:
         lines.append(eco_line)
-    ouk_line = format_oukitel_line(ouk, include_voltage=include_voltage)
+    ouk_line = format_oukitel_line(ouk, include_voltage=include_voltage, effective_grid=effective_grid)
     if ouk_line:
         lines.append(ouk_line)
     return lines
@@ -328,11 +385,13 @@ def build_dashboard_keyboard(
         eco_st = st.get("ecoflow") if isinstance(st.get("ecoflow"), dict) else {}
         eco_ctrl = eco_st.get("auto_ctrl") if isinstance(eco_st.get("auto_ctrl"), dict) else {}
         eco_ac = eco_ctrl.get("ac_enabled")
+        eco_watts = eco_ctrl.get("ac_chg_watts")
         eco_night = bool(eco_ctrl.get("night_ac_off"))
         eco_timer = eco_ctrl.get("ac_timer_off_at")
         rows.append([
-            {"text": "⚡ EcoFlow: Быстро 800Вт", "callback_data": "cb:ef_turbo"},
-            {"text": "🌙 EcoFlow: Тихо 250Вт", "callback_data": "cb:ef_quiet"},
+            {"text": ("✓ " if eco_watts == cfg.ecoflow_turbo_watts else "") + f"⚡ EF {cfg.ecoflow_turbo_watts}Вт", "callback_data": "cb:ef_turbo"},
+            {"text": ("✓ " if eco_watts == 500 else "") + "⚖️ EF 500Вт", "callback_data": "cb:ef_med"},
+            {"text": ("✓ " if eco_watts == cfg.ecoflow_quiet_watts else "") + f"🌙 EF {cfg.ecoflow_quiet_watts}Вт", "callback_data": "cb:ef_quiet"},
         ])
         rows.append([{"text": _port_toggle_label("Розетки EcoFlow", eco_ac), "callback_data": "cb:ef_ac_ask"}])
         rows.append([{"text": _ac_timer_label("EcoFlow", eco_timer, cur_ts), "callback_data": "cb:ef_ac_timer"}])
@@ -450,14 +509,21 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
     if isinstance(stats, dict):
         t_cnt = int(stats.get("outages_count") or 0)
         t_min = int(stats.get("outage_minutes") or 0)
-        for st_key in ("ecoflow", "oukitel"):
-            s_obj = state.get(st_key) or {}
-            if s_obj.get("grid_status") == "off" and s_obj.get("outage_started_ts"):
-                try:
-                    t_min += max(0, int(round((now_ts - float(s_obj["outage_started_ts"])) / 60.0)))
-                    break
-                except (TypeError, ValueError):
-                    pass
+        eff_started = state.get("effective_outage_started_ts")
+        if state.get("effective_grid_status") == "off" and eff_started:
+            try:
+                t_min += max(0, int(round((now_ts - float(eff_started)) / 60.0)))
+            except (TypeError, ValueError):
+                pass
+        else:
+            for st_key in ("ecoflow", "oukitel"):
+                s_obj = state.get(st_key) or {}
+                if s_obj.get("grid_status") == "off" and s_obj.get("outage_started_ts"):
+                    try:
+                        t_min += max(0, int(round((now_ts - float(s_obj["outage_started_ts"])) / 60.0)))
+                        break
+                    except (TypeError, ValueError):
+                        pass
         y_cnt = int(stats.get("yesterday_count") or 0)
         y_min = int(stats.get("yesterday_minutes") or 0)
         stat_parts: list[str] = []
@@ -482,11 +548,10 @@ def build_pinned_dashboard(
 ) -> str:
     now = now_kyiv or datetime.now(KYIV_TZ)
     dtek_status = (dtek or {}).get("status", "dtek_unavailable")
-    primary = _pick_primary_station(eco, ouk)
-    primary_grid = (primary or {}).get("grid_status") if primary else None
+    eff_grid = resolve_effective_grid(mode, dtek, eco, ouk)
 
-    if mode == "HYBRID" and primary_grid in ("on", "off"):
-        if primary_grid == "off":
+    if mode == "HYBRID" and eff_grid in ("on", "off"):
+        if eff_grid == "off":
             header = "🔴 <b>Света нет</b>"
         elif voltage_anomaly:
             header = "⚡ <b>Свет есть (опасное напряжение!)</b>"
@@ -514,7 +579,11 @@ def build_pinned_dashboard(
     if dtek and not dtek.get("schedule_tomorrow") and dtek_status != "dtek_unavailable":
         lines.append("🗓 <b>Завтра:</b> ещё не опубликован")
 
-    station_lines = _format_station_lines(eco, ouk, include_voltage=True) if mode == "HYBRID" else []
+    station_lines = (
+        _format_station_lines(eco, ouk, include_voltage=True, effective_grid=eff_grid)
+        if mode == "HYBRID"
+        else []
+    )
     if station_lines:
         lines.append("")
         lines.extend(station_lines)
@@ -541,9 +610,11 @@ def determine_chat_title(
     """
     dtek_status = (dtek or {}).get("status", "dtek_unavailable")
     primary = _pick_primary_station(eco, ouk)
+    eff_grid = resolve_effective_grid(mode, dtek, eco, ouk)
+    active_stations = [s for s in (eco, ouk) if s]
+    all_offline = bool(active_stations) and all(s.get("grid_status") == "offline" for s in active_stations)
 
-    if mode == "HYBRID" and primary and primary.get("grid_status") in ("on", "off", "offline"):
-        gs = primary.get("grid_status")
+    if mode == "HYBRID" and primary and (all_offline or eff_grid in ("on", "off")):
         soc = primary.get("soc")
         if eco and ouk and not (eco.get("grid_status") == "offline" and ouk.get("grid_status") == "offline"):
             eco_soc_s = f"{eco['soc']}%" if eco.get("soc") is not None else "?%"
@@ -552,20 +623,20 @@ def determine_chat_title(
         else:
             soc_str = f"{soc}%" if soc is not None else "?%"
 
-        active_stations = [s for s in (eco, ouk) if s]
         dynamic_soc = any(
             s.get("grid_status") == "off"
+            or eff_grid == "off"
             or (s.get("grid_status") == "on" and (s.get("watts_in") or 0) > 5)
             for s in active_stations
         )
 
-        if gs == "offline":
+        if all_offline:
             return f"📡 Нет связи | {soc_str}", "offline", soc, False
-        if gs == "on" and voltage_anomaly:
+        if eff_grid == "on" and voltage_anomaly:
             return f"⚡ Напряжение! | {soc_str}", "voltage", soc, dynamic_soc
-        if dtek_status == "emergency":
+        if dtek_status == "emergency" and eff_grid == "on":
             return f"⚠️ Авария | {soc_str}", "emergency", soc, dynamic_soc
-        if gs == "off":
+        if eff_grid == "off":
             return f"🔴 Свет | {soc_str}", "off", soc, True
         return f"🟢 Свет | {soc_str}", "on", soc, dynamic_soc
 
@@ -1038,7 +1109,7 @@ def _prepare_chat_title_action(
     voltage_anomaly: bool = False,
     ouk: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
-    new_title, status_key, soc, dynamic_soc = determine_chat_title(mode, dtek, eco, voltage_anomaly, ouk=ouk)
+    new_title, status_key, soc, _dynamic_soc = determine_chat_title(mode, dtek, eco, voltage_anomaly, ouk=ouk)
     last_title = state.get("last_chat_title")
     last_status = state.get("last_title_status")
     last_soc = state.get("last_title_soc")
@@ -1047,21 +1118,37 @@ def _prepare_chat_title_action(
         return "unchanged", None
 
     status_changed = status_key != last_status
-    soc_shifted = (
-        dynamic_soc
-        and soc is not None
-        and (last_soc is None or abs(int(soc) - int(last_soc)) >= 5)
-    )
-    if not soc_shifted and dynamic_soc:
-        prev_pair = _extract_dual_title_socs(last_title)
-        cur_pair = _extract_dual_title_socs(new_title)
-        if prev_pair and cur_pair:
-            for prev_v, cur_v in zip(prev_pair, cur_pair):
-                if cur_v is not None and (prev_v is None or abs(cur_v - prev_v) >= 5):
-                    soc_shifted = True
-                    break
+    format_changed = False
+    if isinstance(last_title, str):
+        last_head = last_title.split("|", 1)[0].strip()
+        new_head = new_title.split("|", 1)[0].strip()
+        if last_head != new_head or ("|" in last_title) != ("|" in new_title):
+            format_changed = True
 
-    if last_title is not None and not status_changed and not soc_shifted:
+    prev_pair = _extract_dual_title_socs(last_title)
+    cur_pair = _extract_dual_title_socs(new_title)
+    if last_title is not None and (prev_pair is None) != (cur_pair is None):
+        format_changed = True
+
+    soc_shifted = False
+    if prev_pair and cur_pair:
+        for prev_v, cur_v in zip(prev_pair, cur_pair):
+            if cur_v is not None and (
+                prev_v is None
+                or abs(cur_v - prev_v) >= 5
+                or (cur_v == 100 and prev_v != 100)
+            ):
+                soc_shifted = True
+                break
+    elif soc is not None:
+        if (
+            last_soc is None
+            or abs(int(soc) - int(last_soc)) >= 5
+            or (int(soc) == 100 and int(last_soc) != 100)
+        ):
+            soc_shifted = True
+
+    if last_title is not None and not status_changed and not format_changed and not soc_shifted:
         return "throttled", None
 
     result_box = {"note": "title_error"}
@@ -1082,6 +1169,8 @@ def _prepare_chat_title_action(
                 result_box["note"] = "updated"
                 return True
             code = data.get("error_code")
+            desc = redact_text(str(data.get("description") or f"HTTP {resp.status_code}"), cfg)
+            print(f"WARN: setChatTitle failed ({code}): {desc}")
             if code in (400, 403):
                 result_box["note"] = "no_rights"
             elif code == 429:
@@ -1089,7 +1178,8 @@ def _prepare_chat_title_action(
             else:
                 result_box["note"] = f"err_{code}"
             return False
-        except Exception:
+        except Exception as exc:
+            print(f"WARN: setChatTitle error: {redact_text(str(exc), cfg)}")
             result_box["note"] = "title_error"
             return False
 

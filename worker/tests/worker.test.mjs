@@ -10,6 +10,7 @@ import {
   fetchEcoFlowStatus,
   flattenParams,
   hmacSha256Hex,
+  parseEcoFlowQuota,
   pickNumeric,
   setEcoFlowAcChargeWatts,
   setEcoFlowAcEnabled,
@@ -119,6 +120,7 @@ test("Core modules contain zero Node/CF imports and EcoFlow has zero DC-off logi
     assert.doesNotMatch(content, /cfgDcOutSwitch/i);
     assert.doesNotMatch(content, /dcOutSwitch/i);
     assert.doesNotMatch(content, /usb_switch/i);
+    assert.doesNotMatch(content, /mpptCar/i);
   }
 });
 
@@ -1727,4 +1729,149 @@ test("OUKITEL bypass grid detection + EcoFlow DC-off ban + beacon & webhook serv
   assert.match(panelSentTexts.at(-1), /Диагностика системы/);
   assert.match(panelSentTexts.at(-1), /OUKITEL Cloud:.*онлайн/);
 });
+
+test("RIVER 2 Pro real OpenAPI quota parsing, moduleType 5 commands, cb:ef_med, and dual-title healing", async () => {
+  const r2pRaw = {
+    "bms_bmsStatus.remainTime": 0,
+    "bms_emsStatus.dsgRemainTime": 5999,
+    "bms_emsStatus.maxChargeSoc": 80,
+    "bms_emsStatus.minDsgSoc": 20,
+    "inv.inputWatts": 0,
+    "inv.outputWatts": 0,
+    "mppt.cfgAcEnabled": 0,
+    "mppt.cfgAcOutFreq": 50,
+    "mppt.cfgAcOutVol": 230,
+    "mppt.cfgAcXboost": 0,
+    "mppt.inWatts": 0,
+    "pd.bpPowerSoc": 50,
+    "pd.carState": 1,
+    "pd.carWatts": 3,
+    "pd.soc": 87,
+    "pd.typec1Watts": 0,
+    "pd.typecChaWatts": 0,
+    "pd.usb1Watts": 0,
+    "pd.watchIsConfig": 0,
+    "pd.wattsOutSum": 0,
+  };
+  const parsed = parseEcoFlowQuota(r2pRaw, 250);
+  assert.equal(parsed.grid_status, "unknown");
+  assert.equal(parsed.soc, 87);
+  assert.equal(parsed.max_chg_soc, 80);
+  assert.equal(parsed.ac_enabled, 0);
+  assert.equal(parsed.car_state, 1);
+  assert.equal(parsed.watts_out, 3);
+  assert.equal(parsed.slow_chg_watts, 250);
+  assert.equal(parsed.remain_minutes, null);
+
+  const cfgDual = loadConfig(
+    baseEnv({
+      ECOFLOW_ACCESS_KEY: "ak",
+      ECOFLOW_SECRET_KEY: "sk",
+      ECOFLOW_SN: "SN_R2P",
+      ECOFLOW_AUTO_CONTROL: "true",
+      OUKITEL_EMAIL: "u@e.c",
+      OUKITEL_PASSWORD: "pw",
+      OUKITEL_REGION: "EU",
+      OUKITEL_AUTO_CONTROL: "true",
+    })
+  );
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  let gistSt = {
+    pinned_message_id: 70,
+    last_chat_title: "🔴 Свет | 91%",
+    last_title_status: "off",
+    last_title_soc: 91,
+    dtek_cache: { status: "on", schedule_today: [] },
+    ecoflow: { auto_ctrl: { ac_chg_watts: 250, ac_enabled: 0 } },
+    oukitel: { token: "tok", token_expires_at: futureExp, grid_status: "off", last_soc: 91, ac_chg_limit: 25 },
+  };
+  const putBodies = [];
+  const chatTitles = [];
+  const mockDual = makeMockFetch([
+    {
+      match: (u, m) => u.includes("/gists/") && m === "GET",
+      response: () => ({ json: { files: { "state.json": { content: JSON.stringify(gistSt) } } } }),
+    },
+    {
+      match: (u, m) => u.includes("/gists/") && m === "PATCH",
+      response: (_u, _m, body) => {
+        gistSt = JSON.parse(body.files["state.json"].content);
+        return { json: { ok: true } };
+      },
+    },
+    {
+      match: (u) => u.includes("/iot-open/sign/device/list"),
+      response: { json: { code: "0", data: [{ sn: "SN_R2P", online: 1 }] } },
+    },
+    {
+      match: (u) => u.includes("/iot-open/sign/device/quota/all"),
+      response: { json: { code: "0", data: r2pRaw } },
+    },
+    {
+      match: (u, m) => u.includes("/iot-open/sign/device/quota") && m === "PUT",
+      response: (_u, _m, body) => {
+        putBodies.push(body);
+        return { json: { code: "0" } };
+      },
+    },
+    {
+      match: (u) => u.includes("/userDeviceList"),
+      response: { json: { code: 200, data: { list: [{ productKey: "p11uve", deviceKey: "dk1", onlineStatus: 1 }] } } },
+    },
+    {
+      match: (u) => u.includes("/getDeviceBusinessAttributes"),
+      response: {
+        json: {
+          code: 200,
+          data: {
+            deviceData: {},
+            customizeTslInfo: [
+              { resourceCode: "battery_percentage", dataType: "INT", resourceValce: "91" },
+              { resourceCode: "ac_charging_limit", dataType: "INT", resourceValce: "25" },
+              { resourceCode: "total_input_power", dataType: "INT", resourceValce: "0" },
+              { resourceCode: "total_output_power", dataType: "INT", resourceValce: "8" },
+              { resourceCode: "remain_time", dataType: "INT", resourceValce: "1680" },
+              { resourceCode: "ac_switch", dataType: "BOOL", resourceValce: "true" },
+            ],
+          },
+        },
+      },
+    },
+    {
+      match: (u) => u.includes("/editMessageText"),
+      response: { json: { ok: true, result: true } },
+    },
+    {
+      match: (u) => u.includes("/setChatTitle"),
+      response: (_u, _m, body) => {
+        chatTitles.push(body.title);
+        return { json: { ok: true, result: true } };
+      },
+    },
+    {
+      match: (u) => u.includes("/answerCallbackQuery"),
+      response: { json: { ok: true, result: true } },
+    },
+  ]);
+
+  await handleUpdate(
+    cfgDual,
+    {
+      update_id: 201,
+      callback_query: {
+        id: "med1",
+        data: "cb:ef_med",
+        message: { message_id: 70, chat: { id: -100999888777 } },
+      },
+    },
+    mockDual
+  );
+  assert.equal(putBodies.length, 1);
+  assert.equal(putBodies[0].moduleType, 5);
+  assert.equal(putBodies[0].operateType, "acChgCfg");
+  assert.equal(putBodies[0].params.chgWatts, 500);
+  assert.equal(putBodies[0].params.chgPauseFlag, 0);
+  assert.equal(chatTitles.at(-1), "🟢 Свет | 87%/91%");
+});
+
 

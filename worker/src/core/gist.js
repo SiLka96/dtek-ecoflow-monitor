@@ -16,6 +16,8 @@ export function defaultState() {
     last_chat_title: null,
     last_title_status: null,
     last_title_soc: null,
+    effective_grid_status: null,
+    effective_outage_started_ts: null,
     active_outage_message_id: null,
     last_dtek_tg_post_id: null,
     auto_control_paused: false,
@@ -43,12 +45,14 @@ export function defaultState() {
       voltage_anomaly: false,
       auto_ctrl: {
         ac_chg_watts: null,
+        chg_pause_flag: 0,
         max_chg_soc: null,
         ac_enabled: null,
         ac_timer_off_at: null,
         night_ac_off: false,
         night_ac_auto_off: false,
         night_ac_applied_date: null,
+        survival_ac_auto_off: false,
       },
     },
     oukitel: {

@@ -284,21 +284,26 @@ def parse_oukitel_telemetry(
 
     rem_chg = _valid_min(metrics.get("remain_charging_time"))
     rem_dsg = _valid_min(metrics.get("remain_time"))
-    is_discharging = (not has_grid) and (
+    temp_f = _to_float(metrics.get("temp"))
+    chg_lim_f = _to_float(metrics.get("ac_charging_limit"))
+
+    # At high SOC (>=88% BMS hysteresis) or when AC charging is paused (0%), OUKITEL's AC input
+    # wattmeter has a ~15W deadzone on AC bypass while still reporting remain_time.
+    high_soc_or_paused = (soc is not None and soc >= 88.0) or (chg_lim_f is not None and chg_lim_f <= 0.0)
+    above_deadzone_load = total_out is not None and total_out > 15.0
+    low_soc_discharging = (not high_soc_or_paused) and (
         (total_out is not None and total_out > 2.0) or (rem_dsg is not None)
     )
+    is_discharging = (not has_grid) and (above_deadzone_load or low_soc_discharging)
     if has_grid:
         grid_status = "on"
     elif is_discharging:
         grid_status = "off"
     else:
-        # Idle 0W in / 0W out: OUKITEL P-series has no AC input voltmeter at 98-100% standby.
+        # Idle / high-SOC float within wattmeter deadzone: defer to sibling station or DTEK
         grid_status = "unknown"
 
-    remain_minutes = rem_chg if has_grid else rem_dsg
-
-    temp_f = _to_float(metrics.get("temp"))
-    chg_lim_f = _to_float(metrics.get("ac_charging_limit"))
+    remain_minutes = rem_chg if has_grid else (rem_dsg if grid_status == "off" else None)
 
     return {
         "grid_status": grid_status,

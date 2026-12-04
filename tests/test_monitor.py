@@ -10,9 +10,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from config import Config
 from dtek_parser import calculate_hours_off, hours_dict_to_slots
 from dtek_tg_monitor import is_odesa_alert_post, parse_dtek_tg_posts
-from ecoflow_client import _hmac_sha256, _pick_numeric, flatten_params
+from ecoflow_client import _hmac_sha256, _pick_numeric, flatten_params, parse_ecoflow_quota
 from ecoflow_controller import apply_ecoflow_actions, is_manual_override_active, plan_ecoflow_actions
-from main import _is_slot_boundary_due, _rollover_daily_stats, should_notify_dtek_change
+from main import _is_slot_boundary_due, _rollover_daily_stats, main as run_main, should_notify_dtek_change
 from notifier import (
     build_dashboard_keyboard,
     build_overheat_message,
@@ -23,6 +23,7 @@ from notifier import (
     determine_chat_title,
     format_dtek_countdown,
     is_quiet_hours,
+    resolve_effective_grid,
     run_with_service_cleanup,
     sync_dashboard_and_title,
     translate_dtek_text,
@@ -454,7 +455,7 @@ class TestMonitor(unittest.TestCase):
         )
         self.assertEqual(parsed_idle["grid_status"], "unknown")
         idle_title, idle_key, _, _ = determine_chat_title("HYBRID", dtek, None, False, ouk=parsed_idle)
-        self.assertEqual((idle_title, idle_key), ("🟢 Свет (ДТЭК)", "on"))
+        self.assertEqual((idle_title, idle_key), ("🟢 Свет | 98%", "on"))
 
         # String ac_switch ("false"/"0") when dataType is ENUM/TEXT must parse as 0 (OFF)
         parsed_str_off = parse_oukitel_telemetry(
@@ -695,7 +696,7 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(kinds_night["ac_enabled"], 0)
         self.assertEqual(kinds_night["max_chg_soc"], 100)  # Economy 23-06 allows full charge
 
-        # Daytime Economy at 14:00 with SOC 75% pauses charging (maxChgSoc=30)
+        # Daytime Economy at 14:00 with SOC 75% pauses charging (RIVER 2 Pro min maxChgSoc=50 + chgPauseFlag=1)
         auto_st["night_ac_auto_off"] = True
         acts_day_pause = plan_ecoflow_actions(
             cfg_eco,
@@ -707,7 +708,10 @@ class TestMonitor(unittest.TestCase):
         )
         kinds_day = {a["kind"]: a["state_val"] for a in acts_day_pause}
         self.assertEqual(kinds_day["ac_enabled"], 1)  # Auto-restored at 09:00+
-        self.assertEqual(kinds_day["max_chg_soc"], 30)
+        self.assertEqual(kinds_day["max_chg_soc"], 50)
+        chg_pause_act = next(a for a in acts_day_pause if a["kind"] == "ac_chg_watts")
+        self.assertEqual(chg_pause_act["payload"]["moduleType"], 5)
+        self.assertEqual(chg_pause_act["payload"]["params"]["chgPauseFlag"], 1)
 
         # Daytime Economy at 14:00 with SOC 50% < 60% & imminent outage -> emergency charge to 60% turbo
         acts_day_emerg = plan_ecoflow_actions(
@@ -903,6 +907,209 @@ class TestMonitor(unittest.TestCase):
         self.assertIn("cb:ouk_chg_100", pre_cbs)
         self.assertIn("cb:ouk_ac_ask", pre_cbs)
         self.assertIn("49°C", build_overheat_message({"temp_c": 49, "grid_status": "on", "soc": 70}))
+
+    def test_river2_pro_real_quota_and_unified_outage_notifications(self) -> None:
+        # 1. Exact 20-key RIVER 2 Pro OpenAPI payload when sitting above maxChargeSoc=80% with 3W DC router
+        r2p_raw = {
+            "bms_bmsStatus.remainTime": 0,
+            "bms_emsStatus.dsgRemainTime": 5999,
+            "bms_emsStatus.maxChargeSoc": 80,
+            "bms_emsStatus.minDsgSoc": 20,
+            "inv.inputWatts": 0,
+            "inv.outputWatts": 0,
+            "mppt.cfgAcEnabled": 0,
+            "mppt.cfgAcOutFreq": 50,
+            "mppt.cfgAcOutVol": 230,
+            "mppt.cfgAcXboost": 0,
+            "mppt.inWatts": 0,
+            "pd.bpPowerSoc": 50,
+            "pd.carState": 1,
+            "pd.carWatts": 3,
+            "pd.soc": 87,
+            "pd.typec1Watts": 0,
+            "pd.typecChaWatts": 0,
+            "pd.usb1Watts": 0,
+            "pd.watchIsConfig": 0,
+            "pd.wattsOutSum": 0,
+        }
+        parsed_r2p = parse_ecoflow_quota(r2p_raw, fallback_chg_watts=250)
+        self.assertEqual(parsed_r2p["grid_status"], "unknown")
+        self.assertEqual(parsed_r2p["soc"], 87)
+        self.assertEqual(parsed_r2p["max_chg_soc"], 80)
+        self.assertEqual(parsed_r2p["ac_enabled"], 0)
+        self.assertEqual(parsed_r2p["car_state"], 1)
+        self.assertEqual(parsed_r2p["watts_out"], 3)
+        self.assertEqual(parsed_r2p["slow_chg_watts"], 250)
+        self.assertIsNone(parsed_r2p["remain_minutes"])  # 5999 sentinel excluded
+
+        # Charging on RIVER 2 Pro (inv.inputWatts=245) -> grid_status="on"
+        r2p_chg = dict(r2p_raw, **{"inv.inputWatts": 245})
+        self.assertEqual(parse_ecoflow_quota(r2p_chg)["grid_status"], "on")
+        self.assertEqual(parse_ecoflow_quota(r2p_chg)["watts_in"], 245)
+
+        # Discharging below maxChargeSoc-4 (soc=75, maxChargeSoc=85, inv.inputWatts=0) -> grid_status="off"
+        r2p_off = dict(r2p_raw, **{"pd.soc": 75, "bms_emsStatus.maxChargeSoc": 85})
+        self.assertEqual(parse_ecoflow_quota(r2p_off)["grid_status"], "off")
+
+        # Survival mode MUST NOT force-enable AC sockets when user keeps AC=0 (survival_ac_auto_off=False)
+        cfg_surv = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1001",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="ak",
+            ecoflow_secret_key="sk",
+            ecoflow_sn="SN_R2P",
+            ecoflow_auto_control=True,
+            ecoflow_survival_ac_off=True,
+        )
+        acts_no_force = plan_ecoflow_actions(
+            cfg_surv,
+            parsed_r2p,
+            [],
+            datetime(2026, 12, 4, 15, 0, tzinfo=KYIV_TZ),
+            {"ac_enabled": 0, "survival_ac_auto_off": False},
+            state={"dtek_cache": {"status": "on"}},
+        )
+        self.assertFalse(any(a["kind"] == "ac_enabled" for a in acts_no_force))
+
+        # Ensure zero mpptCar DC-off command exists anywhere in Python EcoFlow files
+        for fn in ("ecoflow_client.py", "ecoflow_controller.py"):
+            src = pathlib.Path(__file__).resolve().parent.parent.joinpath(fn).read_text(encoding="utf-8")
+            self.assertNotIn("mpptCar", src)
+
+        # 2. OUKITEL high-SOC (91% >= 88%) with 8W standby load (<15W deadzone) -> "unknown", NOT latched "off"
+        ouk_float = parse_oukitel_telemetry(
+            {
+                "deviceData": {},
+                "customizeTslInfo": [
+                    {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "91"},
+                    {"resourceCode": "ac_charging_limit", "dataType": "INT", "resourceValce": "25"},
+                    {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "0"},
+                    {"resourceCode": "ac_input", "dataType": "INT", "resourceValce": "0"},
+                    {"resourceCode": "total_output_power", "dataType": "INT", "resourceValce": "8"},
+                    {"resourceCode": "remain_time", "dataType": "INT", "resourceValce": "1680"},
+                    {"resourceCode": "ac_switch", "dataType": "BOOL", "resourceValce": "true"},
+                ],
+            },
+            device_online=True,
+        )
+        self.assertEqual(ouk_float["grid_status"], "unknown")
+        self.assertEqual(resolve_effective_grid("HYBRID", {"status": "on"}, parsed_r2p, ouk_float), "on")
+        self.assertEqual(resolve_effective_grid("HYBRID", {"status": "stabilization"}, parsed_r2p, ouk_float), "off")
+
+        # 3. Title heals from stuck single-station "🔴 Свет | 91%" -> dual-station "🟢 Свет | 87%/91%"
+        stuck_state = {
+            "last_chat_title": "🔴 Свет | 91%",
+            "last_title_status": "off",
+            "last_title_soc": 91,
+        }
+        with patch("notifier.requests.post") as mock_tg:
+            mock_tg.return_value.json.return_value = {"ok": True}
+            note = update_chat_title(cfg_surv, stuck_state, "HYBRID", {"status": "on"}, parsed_r2p, False, ouk=ouk_float)
+        self.assertEqual(note, "updated")
+        self.assertEqual(stuck_state["last_chat_title"], "🟢 Свет | 87%/91%")
+        self.assertEqual(stuck_state["last_title_status"], "on")
+
+        # 4. End-to-end main.py transition: idle float stations + DTEK on->stabilization->on sends BOTH chat messages
+        sim_state = _merge_defaults({
+            "effective_grid_status": "on",
+            "last_dtek_check_ts": 0,
+            "last_chat_title": "🟢 Свет | 87%/91%",
+            "last_title_status": "on",
+            "last_title_soc": 87,
+            "pinned_message_id": 50,
+            "dtek_cache": {"date_today": "2026-12-04", "status": "on", "schedule_today": [{"start": "08:00", "end": "12:00"}]},
+            "last_dtek_signature": "sig_init",
+        })
+        sent_chat_msgs: list[str] = []
+        set_titles: list[str] = []
+
+        def fake_tg_post(url, json=None, timeout=15):
+            resp = MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            if url.endswith("/sendMessage"):
+                sent_chat_msgs.append((json or {}).get("text", ""))
+                resp.json.return_value = {"ok": True, "result": {"message_id": 200 + len(sent_chat_msgs)}}
+            elif url.endswith("/setChatTitle"):
+                set_titles.append((json or {}).get("title", ""))
+                resp.json.return_value = {"ok": True, "result": True}
+            else:
+                resp.json.return_value = {"ok": True, "result": True}
+            return resp
+
+        cfg_dual = Config(
+            telegram_bot_token="tok",
+            telegram_chat_id="-1001",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="gid",
+            gist_token="gtok",
+            ecoflow_access_key="ak",
+            ecoflow_secret_key="sk",
+            ecoflow_sn="SN_R2P",
+            oukitel_email="u@e.c",
+            oukitel_password="pw",
+            oukitel_region="EU",
+        )
+        with (
+            patch("main.load_config", return_value=cfg_dual),
+            patch.object(StateStore, "load", side_effect=lambda: sim_state),
+            patch.object(StateStore, "save", side_effect=lambda s: None),
+            patch.object(StateStore, "refresh_worker_flags", side_effect=lambda s: s),
+            patch("main.EcoFlowClient.fetch_status", return_value=parsed_r2p),
+            patch("main.OukitelClient.fetch_status", return_value=ouk_float),
+            patch("main.check_dtek_telegram_channel", return_value=(100, [])),
+            patch(
+                "main.fetch_dtek_status",
+                return_value={
+                    "date_today": "2026-12-04",
+                    "status": "stabilization",
+                    "schedule_today": [{"start": "08:00", "end": "12:00"}],
+                },
+            ),
+            patch("notifier.requests.post", side_effect=fake_tg_post),
+            patch("sys.argv", ["main.py"]),
+        ):
+            rc1 = run_main()
+        self.assertEqual(rc1, 0)
+        self.assertEqual(sim_state["effective_grid_status"], "off")
+        self.assertTrue(any("Свет пропал" in m for m in sent_chat_msgs))
+        self.assertEqual(set_titles[-1], "🔴 Свет | 87%/91%")
+
+        # Now power restores (DTEK -> "on")
+        sim_state["last_dtek_check_ts"] = 0
+        sim_state["effective_outage_started_ts"] = datetime.now().timestamp() - 240 * 60
+        sent_chat_msgs.clear()
+        with (
+            patch("main.load_config", return_value=cfg_dual),
+            patch.object(StateStore, "load", side_effect=lambda: sim_state),
+            patch.object(StateStore, "save", side_effect=lambda s: None),
+            patch.object(StateStore, "refresh_worker_flags", side_effect=lambda s: s),
+            patch("main.EcoFlowClient.fetch_status", return_value=parsed_r2p),
+            patch("main.OukitelClient.fetch_status", return_value=ouk_float),
+            patch("main.check_dtek_telegram_channel", return_value=(100, [])),
+            patch(
+                "main.fetch_dtek_status",
+                return_value={
+                    "date_today": "2026-12-04",
+                    "status": "on",
+                    "schedule_today": [{"start": "08:00", "end": "12:00"}],
+                },
+            ),
+            patch("notifier.requests.post", side_effect=fake_tg_post),
+            patch("sys.argv", ["main.py"]),
+        ):
+            rc2 = run_main()
+        self.assertEqual(rc2, 0)
+        self.assertEqual(sim_state["effective_grid_status"], "on")
+        self.assertTrue(any("Свет появился" in m for m in sent_chat_msgs))
+        self.assertEqual(set_titles[-1], "🟢 Свет | 87%/91%")
 
 
 if __name__ == "__main__":

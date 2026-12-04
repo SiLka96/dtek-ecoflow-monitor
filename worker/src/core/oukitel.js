@@ -315,7 +315,17 @@ export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken
 
   const remChg = validMin(metrics.remain_charging_time);
   const remDsg = validMin(metrics.remain_time);
-  const isDischarging = !hasGrid && ((totalOut !== null && totalOut > 2) || remDsg !== null);
+  const tempF = toFloat(metrics.temp);
+  const chgLimF = toFloat(metrics.ac_charging_limit);
+
+  // At high SOC (>=88% BMS hysteresis) or when AC charging is paused (0%), OUKITEL's AC input
+  // wattmeter has a ~15W deadzone on AC bypass while still reporting remain_time.
+  const highSocOrPaused = (soc !== null && soc >= 88) || (chgLimF !== null && chgLimF <= 0);
+  const aboveDeadzoneLoad = totalOut !== null && totalOut > 15;
+  const lowSocDischarging =
+    !highSocOrPaused && ((totalOut !== null && totalOut > 2) || remDsg !== null);
+  const isDischarging = !hasGrid && (aboveDeadzoneLoad || lowSocDischarging);
+
   let gridStatus = "unknown";
   if (hasGrid) {
     gridStatus = "on";
@@ -323,10 +333,7 @@ export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken
     gridStatus = "off";
   }
 
-  const remainMinutes = hasGrid ? remChg : remDsg;
-
-  const tempF = toFloat(metrics.temp);
-  const chgLimF = toFloat(metrics.ac_charging_limit);
+  const remainMinutes = hasGrid ? remChg : gridStatus === "off" ? remDsg : null;
 
   return {
     grid_status: gridStatus,
