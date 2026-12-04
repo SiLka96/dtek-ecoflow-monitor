@@ -137,10 +137,10 @@ def resolve_effective_grid(
     3. Stations idle/float ("unknown") or DTEK_ONLY -> DTEK live status.
     """
     if mode == "HYBRID":
-        if (eco and eco.get("grid_status") == "on") or (ouk and ouk.get("grid_status") == "on"):
-            return "on"
-        if (eco and eco.get("grid_status") == "off") or (ouk and ouk.get("grid_status") == "off"):
-            return "off"
+        if eco and eco.get("grid_status") in ("on", "off"):
+            return str(eco["grid_status"])
+        if ouk and ouk.get("grid_status") in ("on", "off"):
+            return str(ouk["grid_status"])
 
     dtek_status = (dtek or {}).get("status")
     if dtek_status in ("stabilization", "planned", "emergency", "outage"):

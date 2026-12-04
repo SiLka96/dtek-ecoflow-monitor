@@ -166,8 +166,8 @@ function formatVoltageSuffix(includeVoltage, vol, freq) {
 
 export function resolveEffectiveGrid(mode, dtek, eco = null, ouk = null) {
   if (mode === "HYBRID") {
-    if (eco?.grid_status === "on" || ouk?.grid_status === "on") return "on";
-    if (eco?.grid_status === "off" || ouk?.grid_status === "off") return "off";
+    if (eco?.grid_status === "on" || eco?.grid_status === "off") return eco.grid_status;
+    if (ouk?.grid_status === "on" || ouk?.grid_status === "off") return ouk.grid_status;
   }
   const dtekStatus = dtek?.status || null;
   if (["stabilization", "planned", "emergency", "outage"].includes(dtekStatus)) {
