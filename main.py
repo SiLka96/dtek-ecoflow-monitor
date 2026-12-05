@@ -23,6 +23,7 @@ from notifier import (
     build_low_soc_message,
     build_offline_message,
     build_outage_canceled_message,
+    build_outage_rescheduled_message,
     build_overheat_message,
     build_pinned_dashboard,
     build_pre_outage_keyboard,
@@ -514,6 +515,7 @@ def main() -> int:
             warned_ids: list[str] = list(state.get("warned_slot_ids") or [])
             canceled_ids: list[str] = list(state.get("canceled_slot_ids") or [])
             canceled_set = set(canceled_ids)
+            slot_change_notified = False
 
             for wid in warned_ids:
                 if wid in canceled_set:
@@ -522,11 +524,28 @@ def main() -> int:
                 if old_slot:
                     delta_min = (old_slot["start_dt"] - now_kyiv).total_seconds() / 60.0
                     if -5.0 <= delta_min <= 45.0 and wid not in fresh_slot_ids:
-                        _notify(
-                            build_outage_canceled_message(old_slot, dtek_fresh, eco_data, ouk=ouk_data),
-                            reply_to=state.get("active_outage_message_id"),
-                        )
-                        state["active_outage_message_id"] = None
+                        # Check if DTEK rescheduled this slot (nearby within ±120 min or overlapping)
+                        replacement = None
+                        for fs in fresh_slots:
+                            start_diff = abs((fs["start_dt"] - old_slot["start_dt"]).total_seconds() / 60.0)
+                            overlaps = fs["start_dt"] < old_slot["end_dt"] and fs["end_dt"] > old_slot["start_dt"]
+                            if start_diff <= 120.0 or overlaps:
+                                replacement = fs
+                                break
+                        if replacement is not None:
+                            _notify(
+                                build_outage_rescheduled_message(
+                                    old_slot, replacement, dtek_fresh, eco_data, ouk=ouk_data
+                                ),
+                                reply_to=state.get("active_outage_message_id"),
+                            )
+                        else:
+                            _notify(
+                                build_outage_canceled_message(old_slot, dtek_fresh, eco_data, ouk=ouk_data),
+                                reply_to=state.get("active_outage_message_id"),
+                            )
+                            state["active_outage_message_id"] = None
+                        slot_change_notified = True
                         canceled_ids.append(wid)
                         canceled_set.add(wid)
 
@@ -571,6 +590,7 @@ def main() -> int:
             )
             if (
                 notify_change
+                and not slot_change_notified
                 and (slots_really_changed or not will_emit_grid_alert)
                 and not args.force_report
             ):

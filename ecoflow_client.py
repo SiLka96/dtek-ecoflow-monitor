@@ -253,19 +253,16 @@ def parse_ecoflow_quota(
         has_220v = freq_raw > 10
         grid_status = "on" if has_220v else "off"
     else:
-        # RIVER 2 Pro OpenAPI omits inv.acInVol; infer from AC input watts vs discharge state
+        # RIVER 2 Pro OpenAPI omits inv.acInVol; only treat as definitively "off"
+        # when AC inverter is delivering >5W without AC bypass or total load >15W with 0W AC in.
+        # At <=15W DC float (e.g. 3W router), BMS dsgRemainTime & SOC hysteresis can fluctuate
+        # even while plugged into 220V, so defer to OUKITEL / DTEK ("unknown").
         if (ac_watts_in or 0.0) > 2.0:
             grid_status = "on"
         else:
             ac_load_no_bypass = inv_out is not None and inv_out > 5.0
-            bms_discharging = valid_dsg is not None
-            below_target = (
-                soc_raw is not None
-                and max_chg_raw is not None
-                and soc_raw <= (max_chg_raw - 4.0)
-            )
             heavy_load = watts_out_raw is not None and watts_out_raw > 15.0
-            if ac_load_no_bypass or bms_discharging or below_target or heavy_load:
+            if ac_load_no_bypass or heavy_load:
                 grid_status = "off"
             else:
                 grid_status = "unknown"

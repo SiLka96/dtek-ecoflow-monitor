@@ -953,8 +953,12 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(parse_ecoflow_quota(r2p_chg)["grid_status"], "on")
         self.assertEqual(parse_ecoflow_quota(r2p_chg)["watts_in"], 245)
 
-        # Discharging below maxChargeSoc-4 (soc=75, maxChargeSoc=85, inv.inputWatts=0) -> grid_status="off"
-        r2p_off = dict(r2p_raw, **{"pd.soc": 75, "bms_emsStatus.maxChargeSoc": 85})
+        # Low 3W DC float below maxChargeSoc (soc=75, maxChargeSoc=85, inv.inputWatts=0) stays "unknown" (no false outage)
+        r2p_float_below = dict(r2p_raw, **{"pd.soc": 75, "bms_emsStatus.maxChargeSoc": 85, "bms_emsStatus.dsgRemainTime": 4500})
+        self.assertEqual(parse_ecoflow_quota(r2p_float_below)["grid_status"], "unknown")
+
+        # Real AC inverter output without AC bypass (inv.outputWatts=25, inv.inputWatts=0) -> grid_status="off"
+        r2p_off = dict(r2p_raw, **{"inv.outputWatts": 25})
         self.assertEqual(parse_ecoflow_quota(r2p_off)["grid_status"], "off")
 
         # Survival mode MUST NOT force-enable AC sockets when user keeps AC=0 (survival_ac_auto_off=False)

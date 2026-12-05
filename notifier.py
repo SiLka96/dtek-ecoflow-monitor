@@ -735,6 +735,26 @@ def build_outage_canceled_message(
     return "\n".join(lines)
 
 
+def build_outage_rescheduled_message(
+    old_slot: dict[str, str],
+    new_slot: dict[str, str],
+    dtek: dict[str, Any],
+    eco: dict[str, Any] | None,
+    ouk: dict[str, Any] | None = None,
+) -> str:
+    hrs = calculate_hours_off(dtek.get("schedule_today"))
+    lines = [
+        "🔄 <b>Отключение перенесено</b>",
+        f"🕒 Было: <b>{old_slot['start']}–{old_slot['end']}</b> → Стало: <b>{new_slot['start']}–{new_slot['end']}</b>",
+        f"📅 <b>Сегодня:</b> {format_slots(dtek.get('schedule_today'))} ({hrs:.1f} ч)",
+    ]
+    st_lines = _format_station_lines(eco, ouk)
+    if st_lines:
+        lines.append("")
+        lines.extend(st_lines)
+    return "\n".join(lines)
+
+
 def build_grid_off_message(
     dtek: dict[str, Any] | None,
     eco: dict[str, Any] | None,

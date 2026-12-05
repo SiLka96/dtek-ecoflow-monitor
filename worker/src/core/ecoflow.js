@@ -314,11 +314,8 @@ export function parseEcoFlowQuota(data, fallbackChgWatts = null) {
     gridStatus = "on";
   } else {
     const acLoadNoBypass = invOut !== null && invOut > 5;
-    const bmsDischarging = validDsg !== null;
-    const belowTarget =
-      socRaw !== null && maxChgRaw !== null && socRaw <= maxChgRaw - 4;
     const heavyLoad = wattsOutRaw !== null && wattsOutRaw > 15;
-    gridStatus = acLoadNoBypass || bmsDischarging || belowTarget || heavyLoad ? "off" : "unknown";
+    gridStatus = acLoadNoBypass || heavyLoad ? "off" : "unknown";
   }
 
   let acInFreqHz = null;
