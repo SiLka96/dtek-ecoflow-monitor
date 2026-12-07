@@ -521,8 +521,8 @@ async function triggerOukitelLiveTelemetry(baseUrl, token, pk, dk, attrData, fet
       body: JSON.stringify({
         data: JSON.stringify([{ high_frequency_reporting: hfrVal }]),
         deviceList: [{ deviceKey: dk, productKey: pk }],
-        cacheTime: 30,
-        isCache: 0,
+        cacheTime: 60,
+        isCache: 1,
         isCover: 1,
         dataFormat: 0,
         type: 2,
@@ -581,7 +581,7 @@ export async function fetchOukitelStatus(cfg, state = null, fetchFn = fetch, for
     if (forceWake && parsed.telemetry_age_sec !== null && parsed.telemetry_age_sec > 90) {
       const woke = await triggerOukitelLiveTelemetry(baseUrl, session.token, pk, dk, attrData, fetchFn);
       if (woke) {
-        await new Promise((r) => setTimeout(r, 2200));
+        await new Promise((r) => setTimeout(r, 2500));
         const freshAttr = await fetchAttrsWithSession(cfg, baseUrl, session, state, pk, dk, fetchFn);
         parsed = parseOukitelTelemetry(freshAttr, isOnline, session.reused);
       }

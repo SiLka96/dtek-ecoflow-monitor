@@ -556,13 +556,13 @@ class OukitelClient:
                 json_body={
                     "data": json.dumps([{"high_frequency_reporting": hfr_val}]),
                     "deviceList": [{"deviceKey": dk, "productKey": pk}],
-                    "cacheTime": 30,
-                    "isCache": 0,
+                    "cacheTime": 60,
+                    "isCache": 1,
                     "isCover": 1,
                     "dataFormat": 0,
                     "type": 2,
                 },
-                timeout=8,
+                timeout=10,
             )
             return res.get("code") == 200
         except Exception:
@@ -597,7 +597,7 @@ class OukitelClient:
             age = parsed.get("telemetry_age_sec")
             if force_wake and age is not None and age > 90:
                 if self._trigger_live_telemetry(pk, dk, attr_data):
-                    time.sleep(3.0)
+                    time.sleep(3.5)
                     fresh_attr = self._get_attributes(pk, dk)
                     parsed = parse_oukitel_telemetry(
                         fresh_attr,
