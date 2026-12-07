@@ -124,17 +124,61 @@ def _format_voltage_suffix(include_voltage: bool, vol: float | None, freq: float
     return f" · {vol:.0f} В"
 
 
+def get_active_dtek_slot_id(dtek: dict[str, Any] | None, now_kyiv: datetime | None = None) -> str | None:
+    if not isinstance(dtek, dict):
+        return None
+    now = now_kyiv or datetime.now(KYIV_TZ)
+    today_str = dtek.get("date_today") or now.strftime("%Y-%m-%d")
+    tmrw_str = dtek.get("date_tomorrow") or (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    for d_str, key in ((today_str, "schedule_today"), (tmrw_str, "schedule_tomorrow")):
+        for slot in dtek.get(key) or []:
+            s_str = slot.get("start")
+            e_str = slot.get("end")
+            if not s_str or not e_str:
+                continue
+            s_dt = _parse_slot_dt_kyiv(d_str, s_str)
+            e_dt = _parse_slot_dt_kyiv(d_str, e_str)
+            if not s_dt or not e_dt:
+                continue
+            if e_dt <= s_dt:
+                e_dt += timedelta(days=1)
+            if s_dt <= now < e_dt:
+                return slot.get("slot_id") or f"{d_str}_{s_str}-{e_str}"
+    return None
+
+
+def is_dtek_off_suppressed(
+    state: dict[str, Any] | None,
+    dtek: dict[str, Any] | None,
+    now_kyiv: datetime | None = None,
+) -> bool:
+    if not isinstance(state, dict):
+        return False
+    override_id = state.get("dtek_override_on_slot_id")
+    if not override_id:
+        return False
+    dtek_status = (dtek or {}).get("status")
+    if dtek_status in ("on", "emergency", None):
+        return False
+    active_id = get_active_dtek_slot_id(dtek, now_kyiv)
+    if active_id is not None:
+        return override_id == active_id
+    return str(override_id).startswith("dtek_")
+
+
 def resolve_effective_grid(
     mode: str,
     dtek: dict[str, Any] | None,
     eco: dict[str, Any] | None = None,
     ouk: dict[str, Any] | None = None,
+    suppress_dtek_off: bool = False,
 ) -> str:
     """
     Unified 220V power-state resolver ("on" | "off" | "offline" | "unavailable").
-    1. Physical proof of 220V input on any station -> "on".
-    2. Physical proof of battery discharge on any station -> "off".
-    3. Stations idle/float ("unknown") or DTEK_ONLY -> DTEK live status.
+    1. Physical proof of 220V input or discharge on EcoFlow -> EcoFlow state.
+    2. Else physical proof on OUKITEL (only when fresh, not stale) -> OUKITEL state.
+    3. Stations idle/float ("unknown") or DTEK_ONLY -> DTEK live status
+       (keeping "on" if stations already proved early restoration within this DTEK slot).
     """
     if mode == "HYBRID":
         if eco and eco.get("grid_status") in ("on", "off"):
@@ -143,8 +187,10 @@ def resolve_effective_grid(
             return str(ouk["grid_status"])
 
     dtek_status = (dtek or {}).get("status")
-    if dtek_status in ("stabilization", "planned", "emergency", "outage"):
+    if dtek_status == "emergency":
         return "off"
+    if dtek_status in ("stabilization", "planned", "outage"):
+        return "on" if suppress_dtek_off else "off"
     if dtek_status == "on":
         return "on"
 
@@ -254,6 +300,9 @@ def format_oukitel_line(
     if temp_c is not None:
         t_i = int(temp_c)
         details.append(f"{'🔥' if t_i >= 45 else '🌡'} {t_i}°C")
+    if ouk.get("is_stale") and ouk.get("telemetry_age_sec"):
+        age_min = max(1, int(round(float(ouk["telemetry_age_sec"]) / 60.0)))
+        details.append(f"⚠️ кэш ~{age_min} мин")
     return f"{head}\n└ {' · '.join(details)}" if details else head
 
 
@@ -548,7 +597,8 @@ def build_pinned_dashboard(
 ) -> str:
     now = now_kyiv or datetime.now(KYIV_TZ)
     dtek_status = (dtek or {}).get("status", "dtek_unavailable")
-    eff_grid = resolve_effective_grid(mode, dtek, eco, ouk)
+    suppress_off = is_dtek_off_suppressed(state, dtek, now)
+    eff_grid = resolve_effective_grid(mode, dtek, eco, ouk, suppress_dtek_off=suppress_off)
 
     if mode == "HYBRID" and eff_grid in ("on", "off"):
         if eff_grid == "off":
@@ -604,13 +654,14 @@ def determine_chat_title(
     eco: dict[str, Any] | None,
     voltage_anomaly: bool = False,
     ouk: dict[str, Any] | None = None,
+    suppress_dtek_off: bool = False,
 ) -> tuple[str, str, int | None, bool]:
     """
     Returns (target_title, status_key, soc, is_dynamic_soc_phase).
     """
     dtek_status = (dtek or {}).get("status", "dtek_unavailable")
     primary = _pick_primary_station(eco, ouk)
-    eff_grid = resolve_effective_grid(mode, dtek, eco, ouk)
+    eff_grid = resolve_effective_grid(mode, dtek, eco, ouk, suppress_dtek_off=suppress_dtek_off)
     active_stations = [s for s in (eco, ouk) if s]
     all_offline = bool(active_stations) and all(s.get("grid_status") == "offline" for s in active_stations)
 
@@ -1129,7 +1180,10 @@ def _prepare_chat_title_action(
     voltage_anomaly: bool = False,
     ouk: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
-    new_title, status_key, soc, _dynamic_soc = determine_chat_title(mode, dtek, eco, voltage_anomaly, ouk=ouk)
+    suppress_off = is_dtek_off_suppressed(state, dtek)
+    new_title, status_key, soc, _dynamic_soc = determine_chat_title(
+        mode, dtek, eco, voltage_anomaly, ouk=ouk, suppress_dtek_off=suppress_off
+    )
     last_title = state.get("last_chat_title")
     last_status = state.get("last_title_status")
     last_soc = state.get("last_title_soc")

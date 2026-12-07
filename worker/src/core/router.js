@@ -19,6 +19,7 @@ import {
   editMessageReplyMarkup,
   editMessageText,
   formatKyivHHMM,
+  isDtekOffSuppressed,
   isQuietHoursKyiv,
   pinChatMessage,
   runWithServiceCleanup,
@@ -43,12 +44,14 @@ function extractDualTitleSocs(title) {
 function prepareChatTitleAction(cfg, state, ecoData, oukData, fetchFn) {
   if (!cfg.autoChatTitle) return null;
   const voltageAnomaly = Boolean(state?.ecoflow?.voltage_anomaly);
+  const suppressOff = isDtekOffSuppressed(state, state?.dtek_cache || null);
   const { title, statusKey, soc } = determineChatTitle(
     cfg,
     state?.dtek_cache || null,
     ecoData,
     voltageAnomaly,
-    oukData
+    oukData,
+    suppressOff
   );
   if (title === state.last_chat_title) return null;
 

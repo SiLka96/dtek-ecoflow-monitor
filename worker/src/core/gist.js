@@ -18,6 +18,7 @@ export function defaultState() {
     last_title_soc: null,
     effective_grid_status: null,
     effective_outage_started_ts: null,
+    dtek_override_on_slot_id: null,
     active_outage_message_id: null,
     last_dtek_tg_post_id: null,
     auto_control_paused: false,

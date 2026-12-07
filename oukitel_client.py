@@ -204,6 +204,7 @@ def parse_oukitel_telemetry(
     attr_data: dict[str, Any],
     device_online: bool = True,
     reused_token: bool = False,
+    now_ts: float | None = None,
 ) -> dict[str, Any]:
     device_data = attr_data.get("deviceData") or {}
     tsl_list = attr_data.get("customizeTslInfo") or []
@@ -213,6 +214,7 @@ def parse_oukitel_telemetry(
         return _offline_result(api_ok=True, reused_token=reused_token)
 
     metrics: dict[str, Any] = {}
+    metric_ts_ms: dict[str, int] = {}
     for item in tsl_list:
         code = item.get("resourceCode")
         val_raw = item.get("resourceValce")
@@ -221,6 +223,16 @@ def parse_oukitel_telemetry(
         dtype = str(item.get("dataType") or "").upper()
         if not code or val_raw is None:
             continue
+        raw_ct = item.get("createTime") or item.get("updateTime")
+        if raw_ct is not None:
+            try:
+                ct_i = int(float(raw_ct))
+                if ct_i > 1_000_000_000_000:
+                    metric_ts_ms[code] = ct_i
+                elif ct_i > 1_000_000_000:
+                    metric_ts_ms[code] = ct_i * 1000
+            except (TypeError, ValueError):
+                pass
         if dtype == "INT":
             f = _to_float(val_raw)
             metrics[code] = int(round(f)) if f is not None else None
@@ -239,6 +251,18 @@ def parse_oukitel_telemetry(
                     metrics[code] = val_raw
         else:
             metrics[code] = val_raw
+
+    core_ts = [
+        metric_ts_ms[k]
+        for k in ("battery_percentage", "total_input_power", "total_output_power", "ac_input")
+        if k in metric_ts_ms
+    ]
+    telemetry_ts_ms = max(core_ts) if core_ts else None
+    cur_sec = time.time() if now_ts is None else float(now_ts)
+    telemetry_age_sec: int | None = None
+    if telemetry_ts_ms is not None:
+        telemetry_age_sec = max(0, int(round(cur_sec - telemetry_ts_ms / 1000.0)))
+    is_stale = telemetry_age_sec is not None and telemetry_age_sec > 600
 
     soc = _to_float(metrics.get("battery_percentage"))
     ac_in = _to_float(metrics.get("ac_input"))
@@ -295,7 +319,10 @@ def parse_oukitel_telemetry(
         (total_out is not None and total_out > 2.0) or (rem_dsg is not None)
     )
     is_discharging = (not has_grid) and (above_deadzone_load or low_soc_discharging)
-    if has_grid:
+    if is_stale:
+        # Stale cloud shadow (>10 min old): never trust stale grid state for transitions
+        grid_status = "unknown"
+    elif has_grid:
         grid_status = "on"
     elif is_discharging:
         grid_status = "off"
@@ -303,7 +330,7 @@ def parse_oukitel_telemetry(
         # Idle / high-SOC float within wattmeter deadzone: defer to sibling station or DTEK
         grid_status = "unknown"
 
-    remain_minutes = rem_chg if has_grid else (rem_dsg if grid_status == "off" else None)
+    remain_minutes = rem_chg if grid_status == "on" else (rem_dsg if grid_status == "off" else None)
 
     return {
         "grid_status": grid_status,
@@ -317,6 +344,8 @@ def parse_oukitel_telemetry(
         "remain_minutes": remain_minutes,
         "ac_chg_limit": int(round(chg_lim_f)) if chg_lim_f is not None else None,
         "temp_c": int(round(temp_f)) if temp_f is not None else None,
+        "telemetry_age_sec": telemetry_age_sec,
+        "is_stale": is_stale,
         "api_ok": True,
         "reused_token": reused_token,
     }
@@ -335,6 +364,8 @@ def _offline_result(api_ok: bool, reused_token: bool = False, error: str | None 
         "remain_minutes": None,
         "ac_chg_limit": None,
         "temp_c": None,
+        "telemetry_age_sec": None,
+        "is_stale": False,
         "api_ok": api_ok,
         "reused_token": reused_token,
     }
@@ -503,7 +534,41 @@ class OukitelClient:
             raise RuntimeError(f"OUKITEL telemetry failed (code {code}): {msg}")
         return dict(res.get("data") or {})
 
-    def fetch_status(self) -> dict[str, Any]:
+    def _trigger_live_telemetry(self, pk: str, dk: str, attr_data: dict[str, Any]) -> bool:
+        """
+        Send read-only telemetry wake-up (high_frequency_reporting=1) so OUKITEL pushes fresh
+        MQTT metrics to Acceleronix Cloud (same mechanism used by the Wonderfree app).
+        Does not touch any power relays or charging settings.
+        """
+        tsl = attr_data.get("customizeTslInfo") or []
+        hfr_item = next(
+            (x for x in tsl if isinstance(x, dict) and x.get("resourceCode") == "high_frequency_reporting"),
+            None,
+        )
+        if hfr_item is None:
+            return False
+        hfr_val: Any = True if str(hfr_item.get("dataType") or "").upper() == "BOOL" else 1
+        try:
+            res = self._request_json(
+                "POST",
+                "/v2/binding/enduserapi/batchControlDevice",
+                headers={**self._auth_headers(), "Content-Type": "application/json"},
+                json_body={
+                    "data": json.dumps([{"high_frequency_reporting": hfr_val}]),
+                    "deviceList": [{"deviceKey": dk, "productKey": pk}],
+                    "cacheTime": 30,
+                    "isCache": 0,
+                    "isCover": 1,
+                    "dataFormat": 0,
+                    "type": 2,
+                },
+                timeout=8,
+            )
+            return res.get("code") == 200
+        except Exception:
+            return False
+
+    def fetch_status(self, force_wake: bool = True) -> dict[str, Any]:
         if not self.cfg.oukitel_active:
             return _offline_result(api_ok=False, error="OUKITEL не подключена")
 
@@ -527,6 +592,19 @@ class OukitelClient:
 
             attr_data = self._get_attributes(pk, dk)
             parsed = parse_oukitel_telemetry(attr_data, device_online=is_online, reused_token=self.reused_token)
+
+            # Wake OUKITEL MCU to push fresh telemetry if cached shadow is older than 90s
+            age = parsed.get("telemetry_age_sec")
+            if force_wake and age is not None and age > 90:
+                if self._trigger_live_telemetry(pk, dk, attr_data):
+                    time.sleep(3.0)
+                    fresh_attr = self._get_attributes(pk, dk)
+                    parsed = parse_oukitel_telemetry(
+                        fresh_attr,
+                        device_online=is_online,
+                        reused_token=self.reused_token,
+                    )
+
             parsed["token"] = self.token
             parsed["token_expires_at"] = self.token_expires_at
             return parsed

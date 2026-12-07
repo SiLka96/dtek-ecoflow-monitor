@@ -1878,4 +1878,48 @@ test("RIVER 2 Pro real OpenAPI quota parsing, moduleType 5 commands, cb:ef_med, 
   assert.equal(chatTitles.at(-1), "🟢 Свет | 87%/91%");
 });
 
+test("OUKITEL stale cache forces unknown & early-restoration slot guard prevents false off", () => {
+  const nowSec = 1796652000;
+  const staleMs = String((nowSec - 3600) * 1000);
+  const parsedStale = parseOukitelTelemetry(
+    {
+      deviceData: {},
+      customizeTslInfo: [
+        { resourceCode: "battery_percentage", dataType: "INT", resourceValce: "65", createTime: staleMs },
+        { resourceCode: "total_input_power", dataType: "INT", resourceValce: "0", createTime: staleMs },
+        { resourceCode: "total_output_power", dataType: "INT", resourceValce: "59", createTime: staleMs },
+      ],
+    },
+    true,
+    false,
+    nowSec
+  );
+  assert.equal(parsedStale.is_stale, true);
+  assert.equal(parsedStale.grid_status, "unknown");
+  assert.ok(parsedStale.telemetry_age_sec >= 3599);
+
+  const cfgDual = loadConfig(
+    baseEnv({
+      ECOFLOW_ACCESS_KEY: "ak",
+      ECOFLOW_SECRET_KEY: "sk",
+      ECOFLOW_SN: "SN_R2P",
+    })
+  );
+  const dtekSlot = {
+    date_today: "2026-12-06",
+    status: "stabilization",
+    schedule_today: [{ start: "12:30", end: "16:30", slot_id: "2026-12-06_12:30-16:30" }],
+  };
+  const dashHtml = buildPinnedDashboard(
+    cfgDual,
+    dtekSlot,
+    { grid_status: "unknown", soc: 100 },
+    { dtek_override_on_slot_id: "2026-12-06_12:30-16:30" },
+    new Date("2026-12-06T14:25:00Z"), // 16:25 Kyiv
+    parsedStale
+  );
+  assert.match(dashHtml, /🟢 <b>Свет есть<\/b>/);
+});
+
+
 

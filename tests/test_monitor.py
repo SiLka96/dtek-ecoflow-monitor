@@ -1121,6 +1121,108 @@ class TestMonitor(unittest.TestCase):
         self.assertTrue(any("Свет появился" in m for m in sent_chat_msgs))
         self.assertEqual(set_titles[-1], "🟢 Свет | 87%/91%")
 
+    def test_oukitel_hfr_wakeup_staleness_and_early_restoration_guard(self) -> None:
+        # 1. Stale OUKITEL shadow (>10 min old) must force grid_status="unknown" & flag is_stale
+        now_sec = 1_796_652_000.0
+        stale_ms = str(int((now_sec - 3600) * 1000))
+        fresh_ms = str(int((now_sec - 2) * 1000))
+        attr_stale = {
+            "deviceData": {},
+            "customizeTslInfo": [
+                {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "65", "createTime": stale_ms},
+                {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "0", "createTime": stale_ms},
+                {"resourceCode": "total_output_power", "dataType": "INT", "resourceValce": "59", "createTime": stale_ms},
+                {"resourceCode": "high_frequency_reporting", "dataType": "ENUM", "resourceValce": "0", "createTime": stale_ms},
+            ],
+        }
+        attr_fresh = {
+            "deviceData": {},
+            "customizeTslInfo": [
+                {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "57", "createTime": fresh_ms},
+                {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "0", "createTime": fresh_ms},
+                {"resourceCode": "total_output_power", "dataType": "INT", "resourceValce": "63", "createTime": fresh_ms},
+                {"resourceCode": "high_frequency_reporting", "dataType": "ENUM", "resourceValce": "0", "createTime": fresh_ms},
+            ],
+        }
+        p_stale = parse_oukitel_telemetry(attr_stale, device_online=True, now_ts=now_sec)
+        self.assertTrue(p_stale["is_stale"])
+        self.assertEqual(p_stale["grid_status"], "unknown")
+        self.assertGreaterEqual(p_stale["telemetry_age_sec"], 3599)
+
+        # Active fetch_status triggers high_frequency_reporting=1 when stale (>90s) and re-fetches live 57%
+        cfg_ouk = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="",
+            ecoflow_secret_key="",
+            ecoflow_sn="",
+            oukitel_email="u@e.c",
+            oukitel_password="pw",
+            oukitel_region="EU",
+            oukitel_auto_control=False,
+        )
+        future_exp = int(datetime.now().timestamp()) + 3600
+        st_tok = _merge_defaults({"oukitel": {"token": "tok", "token_expires_at": future_exp}})
+        attr_calls = 0
+        hfr_sent: list[dict] = []
+
+        def fake_wake_req(method, url, **kwargs):
+            nonlocal attr_calls
+            resp = MagicMock()
+            resp.status_code = 200
+            if "userDeviceList" in url:
+                resp.json.return_value = {"code": 200, "data": {"list": [{"productKey": "p11uve", "deviceKey": "dk1", "onlineStatus": 1}]}}
+            elif "getDeviceBusinessAttributes" in url:
+                attr_calls += 1
+                resp.json.return_value = {"code": 200, "data": attr_stale if attr_calls == 1 else attr_fresh}
+            elif "batchControlDevice" in url:
+                hfr_sent.append(json.loads(kwargs["json"]["data"]))
+                resp.json.return_value = {"code": 200}
+            return resp
+
+        with (
+            patch("oukitel_client.requests.request", side_effect=fake_wake_req),
+            patch("oukitel_client.time.sleep", return_value=None),
+            patch("oukitel_client.time.time", return_value=now_sec),
+        ):
+            res_live = OukitelClient(cfg_ouk, state=st_tok).fetch_status()
+        self.assertEqual(hfr_sent, [[{"high_frequency_reporting": 1}]])
+        self.assertEqual(res_live["soc"], 57)
+        self.assertEqual(res_live["grid_status"], "off")
+        self.assertFalse(res_live["is_stale"])
+
+        # 2. Early-restoration slot guard: station proved "on" at 16:15 inside 12:30-16:30 slot,
+        # then went "unknown" at 16:25 while DTEK still says "stabilization" -> MUST stay "on"!
+        dtek_slot = {
+            "date_today": "2026-12-06",
+            "status": "stabilization",
+            "schedule_today": [{"start": "12:30", "end": "16:30", "slot_id": "2026-12-06_12:30-16:30"}],
+        }
+        st_override = {"dtek_override_on_slot_id": "2026-12-06_12:30-16:30"}
+        from notifier import is_dtek_off_suppressed
+        sup = is_dtek_off_suppressed(st_override, dtek_slot, datetime(2026, 12, 6, 16, 25, tzinfo=KYIV_TZ))
+        self.assertTrue(sup)
+        eff = resolve_effective_grid(
+            "HYBRID",
+            dtek_slot,
+            {"grid_status": "unknown", "soc": 100},
+            {"grid_status": "unknown", "soc": 99},
+            suppress_dtek_off=sup,
+        )
+        self.assertEqual(eff, "on")
+        # In a DIFFERENT slot (19:30-20:00), old override does NOT apply!
+        dtek_next = {
+            "date_today": "2026-12-06",
+            "status": "stabilization",
+            "schedule_today": [{"start": "19:30", "end": "20:00", "slot_id": "2026-12-06_19:30-20:00"}],
+        }
+        self.assertFalse(is_dtek_off_suppressed(st_override, dtek_next, datetime(2026, 12, 6, 19, 35, tzinfo=KYIV_TZ)))
+
 
 if __name__ == "__main__":
     unittest.main()

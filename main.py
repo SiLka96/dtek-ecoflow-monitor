@@ -31,6 +31,8 @@ from notifier import (
     build_tg_channel_alert_message,
     build_tomorrow_schedule_message,
     build_voltage_alert_message,
+    get_active_dtek_slot_id,
+    is_dtek_off_suppressed,
     resolve_effective_grid,
     send_telegram_message,
     sync_dashboard_and_title,
@@ -578,7 +580,13 @@ def main() -> int:
             notify_change, diff_old_slots = should_notify_dtek_change(
                 mode, dtek_cache, dtek_fresh, prev_sig, new_sig
             )
-            fresh_eff = resolve_effective_grid(mode, dtek_fresh, eco_data, ouk_data)
+            fresh_eff = resolve_effective_grid(
+                mode,
+                dtek_fresh,
+                eco_data,
+                ouk_data,
+                suppress_dtek_off=is_dtek_off_suppressed(state, dtek_fresh, now_kyiv),
+            )
             prev_eff_for_dtek = state.get("effective_grid_status")
             will_emit_grid_alert = (
                 prev_eff_for_dtek in ("on", "off")
@@ -618,7 +626,27 @@ def main() -> int:
             dtek_cache = dtek_fresh
 
     # 4. Unified Effective Grid State & Outage/Restoration Notifications
-    curr_effective_grid = resolve_effective_grid(mode, dtek_cache, eco_data, ouk_data)
+    dtek_st_now = (dtek_cache or {}).get("status")
+    active_slot_id = get_active_dtek_slot_id(dtek_cache, now_kyiv)
+    existing_override = state.get("dtek_override_on_slot_id")
+    if dtek_st_now in ("on", "emergency", None):
+        state["dtek_override_on_slot_id"] = None
+    elif existing_override and active_slot_id and existing_override != active_slot_id:
+        state["dtek_override_on_slot_id"] = None
+
+    eco_phys = eco_data.get("grid_status") if eco_data else None
+    ouk_phys = ouk_data.get("grid_status") if ouk_data else None
+    if eco_phys == "off" or (eco_phys not in ("on", "off") and ouk_phys == "off"):
+        state["dtek_override_on_slot_id"] = None
+    elif (eco_phys == "on" or ouk_phys == "on") and dtek_st_now in ("stabilization", "planned", "outage"):
+        # Station physically confirmed 220V returned early (or never cut) during this DTEK slot;
+        # remember this slot so idle 0W standby later in the same slot won't falsely flip back to "off".
+        state["dtek_override_on_slot_id"] = active_slot_id or f"dtek_{dtek_st_now}_{today_kyiv_str}"
+
+    suppress_dtek_off = is_dtek_off_suppressed(state, dtek_cache, now_kyiv)
+    curr_effective_grid = resolve_effective_grid(
+        mode, dtek_cache, eco_data, ouk_data, suppress_dtek_off=suppress_dtek_off
+    )
     prev_effective_grid = state.get("effective_grid_status")
 
     # Sync idle ("unknown") stations to confirmed effective grid state

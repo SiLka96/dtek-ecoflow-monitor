@@ -164,14 +164,51 @@ function formatVoltageSuffix(includeVoltage, vol, freq) {
   return ` · ${Math.round(vol)} В`;
 }
 
-export function resolveEffectiveGrid(mode, dtek, eco = null, ouk = null) {
+export function getActiveDtekSlotId(dtek, nowDate = new Date()) {
+  if (!dtek || typeof dtek !== "object") return null;
+  const nowMs = nowDate.getTime();
+  const pToday = getKyivParts(nowDate);
+  const pTmrw = getKyivParts(new Date(nowMs + 86400000));
+  const todayStr = dtek.date_today || `${pToday.year}-${pToday.month}-${pToday.day}`;
+  const tmrwStr = dtek.date_tomorrow || `${pTmrw.year}-${pTmrw.month}-${pTmrw.day}`;
+  for (const [dStr, key] of [
+    [todayStr, "schedule_today"],
+    [tmrwStr, "schedule_tomorrow"],
+  ]) {
+    for (const slot of dtek[key] || []) {
+      const sMs = parseKyivSlotEpochMs(dStr, slot.start);
+      let eMs = parseKyivSlotEpochMs(dStr, slot.end);
+      if (sMs === null || eMs === null) continue;
+      if (eMs <= sMs) eMs += 86400000;
+      if (sMs <= nowMs && nowMs < eMs) {
+        return slot.slot_id || `${dStr}_${slot.start}-${slot.end}`;
+      }
+    }
+  }
+  return null;
+}
+
+export function isDtekOffSuppressed(state, dtek, nowDate = new Date()) {
+  const overrideId = state?.dtek_override_on_slot_id;
+  if (!overrideId) return false;
+  const dtekStatus = dtek?.status || null;
+  if (!dtekStatus || dtekStatus === "on" || dtekStatus === "emergency") return false;
+  const activeId = getActiveDtekSlotId(dtek, nowDate);
+  if (activeId) return overrideId === activeId;
+  return String(overrideId).startsWith("dtek_");
+}
+
+export function resolveEffectiveGrid(mode, dtek, eco = null, ouk = null, suppressDtekOff = false) {
   if (mode === "HYBRID") {
     if (eco?.grid_status === "on" || eco?.grid_status === "off") return eco.grid_status;
     if (ouk?.grid_status === "on" || ouk?.grid_status === "off") return ouk.grid_status;
   }
   const dtekStatus = dtek?.status || null;
-  if (["stabilization", "planned", "emergency", "outage"].includes(dtekStatus)) {
+  if (dtekStatus === "emergency") {
     return "off";
+  }
+  if (["stabilization", "planned", "outage"].includes(dtekStatus)) {
+    return suppressDtekOff ? "on" : "off";
   }
   if (dtekStatus === "on") {
     return "on";
@@ -286,6 +323,10 @@ export function formatOukitelLine(ouk, includeVoltage = false, effectiveGrid = n
   if (ouk.temp_c !== null && ouk.temp_c !== undefined) {
     const ti = Math.round(Number(ouk.temp_c));
     details.push(`${ti >= 45 ? "🔥" : "🌡"} ${ti}°C`);
+  }
+  if (ouk.is_stale && ouk.telemetry_age_sec) {
+    const ageMin = Math.max(1, Math.round(Number(ouk.telemetry_age_sec) / 60));
+    details.push(`⚠️ кэш ~${ageMin} мин`);
   }
   return details.length > 0 ? `${head}\n└ ${details.join(" · ")}` : head;
 }
@@ -588,7 +629,8 @@ function formatControlStatusLines(state, nowDate = new Date()) {
 
 export function buildPinnedDashboard(cfg, dtek, eco, state = null, nowDate = new Date(), ouk = null) {
   const dtekStatus = dtek?.status || "dtek_unavailable";
-  const effGrid = resolveEffectiveGrid(cfg.mode, dtek, eco, ouk);
+  const suppressOff = isDtekOffSuppressed(state, dtek, nowDate);
+  const effGrid = resolveEffectiveGrid(cfg.mode, dtek, eco, ouk, suppressOff);
   const voltageAnomaly = Boolean(state?.ecoflow?.voltage_anomaly);
 
   let header;
@@ -647,10 +689,10 @@ export function buildPinnedDashboard(cfg, dtek, eco, state = null, nowDate = new
   return lines.join("\n");
 }
 
-export function determineChatTitle(cfg, dtek, eco, voltageAnomaly = false, ouk = null) {
+export function determineChatTitle(cfg, dtek, eco, voltageAnomaly = false, ouk = null, suppressDtekOff = false) {
   const dtekStatus = dtek?.status || "dtek_unavailable";
   const primary = pickPrimaryStation(eco, ouk);
-  const effGrid = resolveEffectiveGrid(cfg.mode, dtek, eco, ouk);
+  const effGrid = resolveEffectiveGrid(cfg.mode, dtek, eco, ouk, suppressDtekOff);
   const activeStations = [eco, ouk].filter(Boolean);
   const allOffline = activeStations.length > 0 && activeStations.every((s) => s.grid_status === "offline");
 
@@ -685,7 +727,7 @@ export function determineChatTitle(cfg, dtek, eco, voltageAnomaly = false, ouk =
 }
 
 export function buildStatusMessage(cfg, dtek, eco, state = null, nowDate = new Date(), ouk = null) {
-  const effGrid = resolveEffectiveGrid(cfg.mode, dtek, eco, ouk);
+  const effGrid = resolveEffectiveGrid(cfg.mode, dtek, eco, ouk, isDtekOffSuppressed(state, dtek, nowDate));
   const lines = ["📊 <b>Текущий статус</b>"];
   const countdown = formatDtekCountdown(dtek, nowDate);
   if (countdown) lines.push(countdown);

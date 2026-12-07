@@ -27,6 +27,7 @@ def default_state() -> dict[str, Any]:
         "last_title_soc": None,
         "effective_grid_status": None,
         "effective_outage_started_ts": None,
+        "dtek_override_on_slot_id": None,
         "active_outage_message_id": None,
         "last_dtek_tg_post_id": None,
         "auto_control_paused": False,

@@ -216,6 +216,8 @@ function emptyOfflineOuk(apiOk, reusedToken = false, error = null) {
     remain_minutes: null,
     ac_chg_limit: null,
     temp_c: null,
+    telemetry_age_sec: null,
+    is_stale: false,
     api_ok: apiOk,
     reused_token: reusedToken,
   };
@@ -238,7 +240,12 @@ function parseSwitchFlag(metrics, subData, key, allowNumericFallback = false) {
   return raw ? 1 : 0;
 }
 
-export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken = false) {
+export function parseOukitelTelemetry(
+  attrData,
+  deviceOnline = true,
+  reusedToken = false,
+  nowSec = Date.now() / 1000
+) {
   const deviceData = attrData?.deviceData || {};
   const tslList = Array.isArray(attrData?.customizeTslInfo) ? attrData.customizeTslInfo : [];
 
@@ -248,11 +255,21 @@ export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken
   }
 
   const metrics = {};
+  const metricTsMs = {};
   for (const item of tslList) {
     const code = item?.resourceCode;
     const valRaw = item?.resourceValce ?? item?.resourceValue;
     const dtype = String(item?.dataType || "").toUpperCase();
     if (!code || valRaw === null || valRaw === undefined) continue;
+
+    const rawCt = item?.createTime ?? item?.updateTime;
+    if (rawCt !== null && rawCt !== undefined && String(rawCt).trim() !== "") {
+      const ctNum = Number(rawCt);
+      if (Number.isFinite(ctNum)) {
+        if (ctNum > 1_000_000_000_000) metricTsMs[code] = Math.trunc(ctNum);
+        else if (ctNum > 1_000_000_000) metricTsMs[code] = Math.trunc(ctNum * 1000);
+      }
+    }
 
     if (dtype === "INT") {
       const f = toFloat(valRaw);
@@ -273,6 +290,14 @@ export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken
       metrics[code] = valRaw;
     }
   }
+
+  const coreTs = ["battery_percentage", "total_input_power", "total_output_power", "ac_input"]
+    .map((k) => metricTsMs[k])
+    .filter((v) => v !== undefined);
+  const telemetryTsMs = coreTs.length > 0 ? Math.max(...coreTs) : null;
+  const telemetryAgeSec =
+    telemetryTsMs !== null ? Math.max(0, Math.round(nowSec - telemetryTsMs / 1000)) : null;
+  const isStale = telemetryAgeSec !== null && telemetryAgeSec > 600;
 
   const soc = toFloat(metrics.battery_percentage);
   const acIn = toFloat(metrics.ac_input);
@@ -327,13 +352,15 @@ export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken
   const isDischarging = !hasGrid && (aboveDeadzoneLoad || lowSocDischarging);
 
   let gridStatus = "unknown";
-  if (hasGrid) {
+  if (isStale) {
+    gridStatus = "unknown";
+  } else if (hasGrid) {
     gridStatus = "on";
   } else if (isDischarging) {
     gridStatus = "off";
   }
 
-  const remainMinutes = hasGrid ? remChg : gridStatus === "off" ? remDsg : null;
+  const remainMinutes = gridStatus === "on" ? remChg : gridStatus === "off" ? remDsg : null;
 
   return {
     grid_status: gridStatus,
@@ -347,6 +374,8 @@ export function parseOukitelTelemetry(attrData, deviceOnline = true, reusedToken
     remain_minutes: remainMinutes,
     ac_chg_limit: chgLimF !== null ? Math.round(chgLimF) : null,
     temp_c: tempF !== null ? Math.round(tempF) : null,
+    telemetry_age_sec: telemetryAgeSec,
+    is_stale: isStale,
     api_ok: true,
     reused_token: reusedToken,
   };
@@ -477,7 +506,37 @@ async function fetchAttrsWithSession(cfg, baseUrl, session, state, pk, dk, fetch
   return res?.data || {};
 }
 
-export async function fetchOukitelStatus(cfg, state = null, fetchFn = fetch) {
+async function triggerOukitelLiveTelemetry(baseUrl, token, pk, dk, attrData, fetchFn) {
+  const tsl = Array.isArray(attrData?.customizeTslInfo) ? attrData.customizeTslInfo : [];
+  const hfrItem = tsl.find((x) => x?.resourceCode === "high_frequency_reporting");
+  if (!hfrItem) return false;
+  const hfrVal = String(hfrItem.dataType || "").toUpperCase() === "BOOL" ? true : 1;
+  try {
+    const resp = await fetchFn(`${baseUrl}/v2/binding/enduserapi/batchControlDevice`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(token),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        data: JSON.stringify([{ high_frequency_reporting: hfrVal }]),
+        deviceList: [{ deviceKey: dk, productKey: pk }],
+        cacheTime: 30,
+        isCache: 0,
+        isCover: 1,
+        dataFormat: 0,
+        type: 2,
+      }),
+    });
+    if (!resp.ok) return false;
+    const res = await resp.json().catch(() => ({}));
+    return res?.code === 200;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchOukitelStatus(cfg, state = null, fetchFn = fetch, forceWake = true) {
   if (!cfg.oukitelActive) {
     return emptyOfflineOuk(false, false, "OUKITEL не подключена");
   }
@@ -516,7 +575,18 @@ export async function fetchOukitelStatus(cfg, state = null, fetchFn = fetch) {
     }
 
     const attrData = await fetchAttrsWithSession(cfg, baseUrl, session, state, pk, dk, fetchFn);
-    const parsed = parseOukitelTelemetry(attrData, isOnline, session.reused);
+    let parsed = parseOukitelTelemetry(attrData, isOnline, session.reused);
+
+    // Wake OUKITEL MCU to push fresh telemetry if cached shadow is older than 90s
+    if (forceWake && parsed.telemetry_age_sec !== null && parsed.telemetry_age_sec > 90) {
+      const woke = await triggerOukitelLiveTelemetry(baseUrl, session.token, pk, dk, attrData, fetchFn);
+      if (woke) {
+        await new Promise((r) => setTimeout(r, 2200));
+        const freshAttr = await fetchAttrsWithSession(cfg, baseUrl, session, state, pk, dk, fetchFn);
+        parsed = parseOukitelTelemetry(freshAttr, isOnline, session.reused);
+      }
+    }
+
     parsed.token = session.token;
     parsed.token_expires_at = session.token_expires_at;
     return parsed;
