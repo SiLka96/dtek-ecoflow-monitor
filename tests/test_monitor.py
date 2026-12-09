@@ -22,6 +22,7 @@ from notifier import (
     build_pre_outage_warning,
     compute_schedule_diff,
     determine_chat_title,
+    format_day_visual_schedule,
     format_dtek_countdown,
     is_quiet_hours,
     resolve_effective_grid,
@@ -1236,6 +1237,35 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(kb_app["inline_keyboard"][1][1]["callback_data"], "cb:refresh_dtek")
         kb_alert = build_alert_miniapp_keyboard(cfg_app)
         self.assertEqual(kb_alert["inline_keyboard"][0][0]["url"], "https://t.me/odesa_light_monitor_bot?startapp=panel")
+
+        # Visual 24-hour emoji schedule: full-hour, half-hour boundary, current-hour dot, and 0-outage day
+        vis_today = format_day_visual_schedule(
+            "📅",
+            "Сегодня",
+            "2026-12-09",
+            [{"start": "14:00", "end": "18:00"}],
+            now_hour=21,
+        )
+        self.assertIn("без света <b>4.0 ч</b> · со светом <b>20.0 ч</b>", vis_today[0])
+        self.assertEqual(vis_today[1], "<code>00–12</code> 🟩🟩🟩🟩🟩🟩 🟩🟩🟩🟩🟩🟩")
+        self.assertEqual(vis_today[2], "<code>12–24</code> 🟩🟩🟥🟥🟥🟥 🟩🟩🟩🟢🟩🟩")
+        self.assertIn("14:00–18:00", vis_today[3])
+
+        vis_tmrw = format_day_visual_schedule(
+            "🗓",
+            "Завтра",
+            "2026-12-10",
+            [{"start": "11:00", "end": "18:00"}, {"start": "21:30", "end": "24:00"}],
+            now_hour=None,
+        )
+        self.assertIn("без света <b>9.5 ч</b> · со светом <b>14.5 ч</b>", vis_tmrw[0])
+        self.assertEqual(vis_tmrw[1], "<code>00–12</code> 🟩🟩🟩🟩🟩🟩 🟩🟩🟩🟩🟩🟥")
+        self.assertEqual(vis_tmrw[2], "<code>12–24</code> 🟥🟥🟥🟥🟥🟥 🟩🟩🟩🟧🟥🟥")
+
+        vis_clear = format_day_visual_schedule("📅", "Сегодня", "2026-12-11", [], now_hour=10)
+        self.assertEqual(len(vis_clear), 3)
+        self.assertIn("24.0 ч", vis_clear[0])
+        self.assertIn("🟢", vis_clear[1])
 
         # 25-min old telemetry is NOT stale (<40 min) and does not wake under 30-min normal budget
         age25_ms = str(int((now_sec - 1500) * 1000))

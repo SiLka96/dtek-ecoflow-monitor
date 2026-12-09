@@ -29,6 +29,7 @@ import {
   buildDashboardKeyboard,
   buildPinnedDashboard,
   buildScheduleMessage,
+  formatDayVisualSchedule,
   formatDtekCountdown,
   runWithServiceCleanup,
 } from "../src/core/telegram.js";
@@ -2189,6 +2190,28 @@ test("Mini App HTML, initData HMAC verification, group auth, state/action API, a
   );
   assert.equal(dmRes.handled, "private_miniapp");
   assert.equal(dmMessages.at(-1).reply_markup.inline_keyboard[0][0].web_app.url, cfg.webappUrl);
+
+  // 8. Visual 24-hour emoji schedule parity with Python
+  const visToday = formatDayVisualSchedule("📅", "Сегодня", "2026-12-09", [{ start: "14:00", end: "18:00" }], 21);
+  assert.match(visToday[0], /без света <b>4\.0 ч<\/b> · со светом <b>20\.0 ч<\/b>/);
+  assert.equal(visToday[1], "<code>00–12</code> 🟩🟩🟩🟩🟩🟩 🟩🟩🟩🟩🟩🟩");
+  assert.equal(visToday[2], "<code>12–24</code> 🟩🟩🟥🟥🟥🟥 🟩🟩🟩🟢🟩🟩");
+
+  const visTmrw = formatDayVisualSchedule(
+    "🗓",
+    "Завтра",
+    "2026-12-10",
+    [{ start: "11:00", end: "18:00" }, { start: "21:30", end: "24:00" }],
+    null
+  );
+  assert.match(visTmrw[0], /без света <b>9\.5 ч<\/b> · со светом <b>14\.5 ч<\/b>/);
+  assert.equal(visTmrw[1], "<code>00–12</code> 🟩🟩🟩🟩🟩🟩 🟩🟩🟩🟩🟩🟥");
+  assert.equal(visTmrw[2], "<code>12–24</code> 🟥🟥🟥🟥🟥🟥 🟩🟩🟩🟧🟥🟥");
+
+  const visClear = formatDayVisualSchedule("📅", "Сегодня", "2026-12-11", [], 10);
+  assert.equal(visClear.length, 3);
+  assert.match(visClear[0], /24\.0 ч/);
+  assert.match(visClear[1], /🟢/);
 });
 
 

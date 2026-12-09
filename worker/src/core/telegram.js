@@ -339,8 +339,76 @@ function pickPrimaryStation(eco, ouk) {
   return eco || ouk || null;
 }
 
-export function formatDtekBlock(dtek, includeSchedule = true) {
+function formatShortDateSuffix(dateStr) {
+  if (!dateStr || typeof dateStr !== "string") return "";
+  const parts = dateStr.trim().split("-");
+  if (parts.length === 3 && parts[1].length === 2 && parts[2].length === 2) {
+    return ` (${parts[2]}.${parts[1]})`;
+  }
+  return "";
+}
+
+function slotHhmmToMin(hhmm) {
+  const s = String(hhmm || "").trim();
+  if (s === "24:00") return 1440;
+  const parts = s.split(":");
+  if (parts.length !== 2) return null;
+  const h = Number.parseInt(parts[0], 10);
+  const m = Number.parseInt(parts[1], 10);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+  return Math.max(0, Math.min(1440, h * 60 + m));
+}
+
+export function formatDayVisualSchedule(icon, dayTitle, dateStr, slots, nowHour = null) {
+  const slotList = Array.isArray(slots) ? slots : [];
+  const offMask = new Uint8Array(1440);
+  for (const s of slotList) {
+    const sm = slotHhmmToMin(s?.start);
+    const em = slotHhmmToMin(s?.end);
+    if (sm === null || em === null || em <= sm) continue;
+    offMask.fill(1, sm, em);
+  }
+
+  const cells = [];
+  for (let h = 0; h < 24; h++) {
+    let offMins = 0;
+    for (let m = h * 60; m < (h + 1) * 60; m++) {
+      offMins += offMask[m];
+    }
+    const isNow = nowHour !== null && nowHour !== undefined && h === nowHour;
+    if (offMins === 0) {
+      cells.push(isNow ? "🟢" : "🟩");
+    } else if (offMins >= 55) {
+      cells.push(isNow ? "🔴" : "🟥");
+    } else {
+      cells.push(isNow ? "🟠" : "🟧");
+    }
+  }
+
+  const row1 = `<code>00–12</code> ${cells.slice(0, 6).join("")} ${cells.slice(6, 12).join("")}`;
+  const row2 = `<code>12–24</code> ${cells.slice(12, 18).join("")} ${cells.slice(18, 24).join("")}`;
+  const dateSuffix = formatShortDateSuffix(dateStr);
+  const hrsOff = calculateHoursOff(slotList);
+  const hrsOn = Math.max(0, Math.round((24 - hrsOff) * 10) / 10);
+
+  if (slotList.length > 0) {
+    return [
+      `${icon} <b>${dayTitle}${dateSuffix}:</b> без света <b>${hrsOff.toFixed(1)} ч</b> · со светом <b>${hrsOn.toFixed(1)} ч</b>`,
+      row1,
+      row2,
+      `🔌 Отключения: <b>${formatSlots(slotList)}</b>`,
+    ];
+  }
+  return [
+    `${icon} <b>${dayTitle}${dateSuffix}:</b> весь день со светом (<b>24.0 ч</b>)`,
+    row1,
+    row2,
+  ];
+}
+
+export function formatDtekBlock(dtek, includeSchedule = true, nowDate = new Date()) {
   if (!dtek) return ["⚡ <b>ДТЭК:</b> нет данных"];
+  const { hourNum } = getKyivParts(nowDate);
   const status = dtek.status || "dtek_unavailable";
   const queueRu = translateDtekText(dtek.queue);
   const queueSuffix = queueRu ? ` (${queueRu})` : "";
@@ -351,9 +419,10 @@ export function formatDtekBlock(dtek, includeSchedule = true) {
     const lines = [`⚡ <b>ДТЭК:</b> сайт временно недоступен (данные из кэша)${queueSuffix}`];
     if (includeSchedule) {
       const todaySlots = dtek.schedule_today || [];
-      const hrs = calculateHoursOff(todaySlots).toFixed(1);
-      lines.push(`📅 <b>Сегодня (кэш):</b> ${formatSlots(todaySlots)}`);
-      lines.push(`⏱ <b>Без света сегодня:</b> ${hrs} ч`);
+      lines.push(
+        "",
+        ...formatDayVisualSchedule("📅", "Сегодня (кэш)", dtek.date_today, todaySlots, hourNum)
+      );
     }
     return lines;
   }
@@ -381,12 +450,16 @@ export function formatDtekBlock(dtek, includeSchedule = true) {
 
   if (includeSchedule) {
     const todaySlots = dtek.schedule_today || [];
-    const hrsToday = calculateHoursOff(todaySlots).toFixed(1);
-    lines.push(`📅 <b>Сегодня:</b> ${formatSlots(todaySlots)} (<b>${hrsToday} ч</b>)`);
+    lines.push(
+      "",
+      ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, hourNum)
+    );
     const tomorrowSlots = dtek.schedule_tomorrow;
     if (Array.isArray(tomorrowSlots) && tomorrowSlots.length > 0) {
-      const hrsTmrw = calculateHoursOff(tomorrowSlots).toFixed(1);
-      lines.push(`🗓 <b>Завтра:</b> ${formatSlots(tomorrowSlots)} (<b>${hrsTmrw} ч</b>)`);
+      lines.push(
+        "",
+        ...formatDayVisualSchedule("🗓", "Завтра", dtek.date_tomorrow, tomorrowSlots, null)
+      );
     }
   }
   return lines;
@@ -630,6 +703,7 @@ function formatControlStatusLines(state, nowDate = new Date()) {
     const yMin = Number(stats.yesterday_minutes || 0);
     const statParts = [];
     if (tCnt > 0 || tMin > 0) statParts.push(`сегодня ${tCnt} откл. (${formatDurationMinutes(tMin)})`);
+    else if (stats.date && (yCnt > 0 || yMin > 0)) statParts.push("сегодня 0 откл.");
     if (yCnt > 0 || yMin > 0) statParts.push(`вчера ${yCnt} откл. (${formatDurationMinutes(yMin)})`);
     if (statParts.length > 0) {
       lines.push(`📊 <b>Факт света:</b> ${statParts.join(" · ")}`);
@@ -672,7 +746,7 @@ export function buildPinnedDashboard(cfg, dtek, eco, state = null, nowDate = new
   const lines = [header];
   const countdown = formatDtekCountdown(dtek, nowDate);
   if (countdown) lines.push(countdown);
-  lines.push("", ...formatDtekBlock(dtek, true));
+  lines.push("", ...formatDtekBlock(dtek, true, nowDate));
 
   if (dtek && (!dtek.schedule_tomorrow || dtek.schedule_tomorrow.length === 0) && dtekStatus !== "dtek_unavailable") {
     lines.push("🗓 <b>Завтра:</b> ещё не опубликован");
@@ -809,24 +883,25 @@ export function buildDiagMessage(cfg, state, timings, ecoData, oukData, nowDate 
   return lines.join("\n");
 }
 
-export function buildScheduleMessage(dtek) {
+export function buildScheduleMessage(dtek, nowDate = new Date()) {
   if (!dtek) return "⚡ <b>ДТЭК:</b> график ещё не загружен в кэш.";
+  const { hourNum } = getKyivParts(nowDate);
   const queueRu = translateDtekText(dtek.queue);
   const queueStr = queueRu ? ` (${queueRu})` : "";
   const todaySlots = dtek.schedule_today || [];
   const tmrwSlots = dtek.schedule_tomorrow || [];
-  const hrsToday = calculateHoursOff(todaySlots).toFixed(1);
   const lines = [
     `📅 <b>График ДТЭК${queueStr}</b>`,
-    `• <b>Сегодня (${dtek.date_today || "—"}):</b> ${formatSlots(todaySlots)} (<b>${hrsToday} ч</b> без света)`,
+    "",
+    ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, hourNum),
   ];
   if (tmrwSlots.length > 0) {
-    const hrsTmrw = calculateHoursOff(tmrwSlots).toFixed(1);
     lines.push(
-      `• <b>Завтра (${dtek.date_tomorrow || "—"}):</b> ${formatSlots(tmrwSlots)} (<b>${hrsTmrw} ч</b> без света)`
+      "",
+      ...formatDayVisualSchedule("🗓", "Завтра", dtek.date_tomorrow, tmrwSlots, null)
     );
   } else {
-    lines.push("• <b>Завтра:</b> ещё не опубликован");
+    lines.push("", "🗓 <b>Завтра:</b> ещё не опубликован");
   }
   return lines.join("\n");
 }

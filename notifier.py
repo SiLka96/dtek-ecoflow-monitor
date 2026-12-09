@@ -334,10 +334,86 @@ def _format_station_lines(
     return lines
 
 
-def format_dtek_block(dtek: dict[str, Any] | None, include_schedule: bool = True) -> list[str]:
+def _format_short_date_suffix(date_str: str | None) -> str:
+    if not date_str or not isinstance(date_str, str):
+        return ""
+    parts = date_str.strip().split("-")
+    if len(parts) == 3 and len(parts[1]) == 2 and len(parts[2]) == 2:
+        return f" ({parts[2]}.{parts[1]})"
+    return ""
+
+
+def _slot_hhmm_to_min(hhmm: str) -> int | None:
+    s = str(hhmm or "").strip()
+    if s == "24:00":
+        return 1440
+    parts = s.split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        h, m = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    return max(0, min(1440, h * 60 + m))
+
+
+def format_day_visual_schedule(
+    icon: str,
+    day_title: str,
+    date_str: str | None,
+    slots: list[dict[str, str]] | None,
+    now_hour: int | None = None,
+) -> list[str]:
+    slot_list = slots or []
+    off_mask = [False] * 1440
+    for s in slot_list:
+        sm = _slot_hhmm_to_min(s.get("start", ""))
+        em = _slot_hhmm_to_min(s.get("end", ""))
+        if sm is None or em is None or em <= sm:
+            continue
+        for m in range(sm, em):
+            off_mask[m] = True
+
+    cells: list[str] = []
+    for h in range(24):
+        off_mins = sum(1 for m in off_mask[h * 60 : (h + 1) * 60] if m)
+        is_now = now_hour is not None and h == now_hour
+        if off_mins == 0:
+            cells.append("🟢" if is_now else "🟩")
+        elif off_mins >= 55:
+            cells.append("🔴" if is_now else "🟥")
+        else:
+            cells.append("🟠" if is_now else "🟧")
+
+    row1 = f"<code>00–12</code> {''.join(cells[0:6])} {''.join(cells[6:12])}"
+    row2 = f"<code>12–24</code> {''.join(cells[12:18])} {''.join(cells[18:24])}"
+    date_suffix = _format_short_date_suffix(date_str)
+    hrs_off = calculate_hours_off(slot_list)
+    hrs_on = max(0.0, round(24.0 - hrs_off, 1))
+
+    if slot_list:
+        return [
+            f"{icon} <b>{day_title}{date_suffix}:</b> без света <b>{hrs_off:.1f} ч</b> · со светом <b>{hrs_on:.1f} ч</b>",
+            row1,
+            row2,
+            f"🔌 Отключения: <b>{format_slots(slot_list)}</b>",
+        ]
+    return [
+        f"{icon} <b>{day_title}{date_suffix}:</b> весь день со светом (<b>24.0 ч</b>)",
+        row1,
+        row2,
+    ]
+
+
+def format_dtek_block(
+    dtek: dict[str, Any] | None,
+    include_schedule: bool = True,
+    now_kyiv: datetime | None = None,
+) -> list[str]:
     if not dtek:
         return ["⚡ <b>ДТЭК:</b> нет данных"]
 
+    now = now_kyiv or datetime.now(KYIV_TZ)
     status = dtek.get("status", "dtek_unavailable")
     queue_ru = translate_dtek_text(dtek.get("queue"))
     queue_suffix = f" ({queue_ru})" if queue_ru else ""
@@ -348,9 +424,12 @@ def format_dtek_block(dtek: dict[str, Any] | None, include_schedule: bool = True
         lines = [f"⚡ <b>ДТЭК:</b> сайт временно недоступен (данные из кэша){queue_suffix}"]
         if include_schedule:
             today_slots = dtek.get("schedule_today") or []
-            hrs = calculate_hours_off(today_slots)
-            lines.append(f"📅 <b>Сегодня (кэш):</b> {format_slots(today_slots)}")
-            lines.append(f"⏱ <b>Без света сегодня:</b> {hrs:.1f} ч")
+            lines.append("")
+            lines.extend(
+                format_day_visual_schedule(
+                    "📅", "Сегодня (кэш)", dtek.get("date_today"), today_slots, now_hour=now.hour
+                )
+            )
         return lines
 
     src_note = " <i>(резервное зеркало)</i>" if is_mirror else (" <i>(кэш)</i>" if is_cached else "")
@@ -369,12 +448,20 @@ def format_dtek_block(dtek: dict[str, Any] | None, include_schedule: bool = True
 
     if include_schedule:
         today_slots = dtek.get("schedule_today") or []
-        hrs_today = calculate_hours_off(today_slots)
-        lines.append(f"📅 <b>Сегодня:</b> {format_slots(today_slots)} (<b>{hrs_today:.1f} ч</b>)")
+        lines.append("")
+        lines.extend(
+            format_day_visual_schedule(
+                "📅", "Сегодня", dtek.get("date_today"), today_slots, now_hour=now.hour
+            )
+        )
         tomorrow_slots = dtek.get("schedule_tomorrow")
         if tomorrow_slots:
-            hrs_tmrw = calculate_hours_off(tomorrow_slots)
-            lines.append(f"🗓 <b>Завтра:</b> {format_slots(tomorrow_slots)} (<b>{hrs_tmrw:.1f} ч</b>)")
+            lines.append("")
+            lines.extend(
+                format_day_visual_schedule(
+                    "🗓", "Завтра", dtek.get("date_tomorrow"), tomorrow_slots, now_hour=None
+                )
+            )
     return lines
 
 
@@ -600,6 +687,8 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
         stat_parts: list[str] = []
         if t_cnt > 0 or t_min > 0:
             stat_parts.append(f"сегодня {t_cnt} откл. ({format_duration_minutes(t_min)})")
+        elif stats.get("date") and (y_cnt > 0 or y_min > 0):
+            stat_parts.append("сегодня 0 откл.")
         if y_cnt > 0 or y_min > 0:
             stat_parts.append(f"вчера {y_cnt} откл. ({format_duration_minutes(y_min)})")
         if stat_parts:
@@ -646,7 +735,7 @@ def build_pinned_dashboard(
     if countdown:
         lines.append(countdown)
     lines.append("")
-    lines.extend(format_dtek_block(dtek, include_schedule=True))
+    lines.extend(format_dtek_block(dtek, include_schedule=True, now_kyiv=now))
 
     if dtek and not dtek.get("schedule_tomorrow") and dtek_status != "dtek_unavailable":
         lines.append("🗓 <b>Завтра:</b> ещё не опубликован")
@@ -795,11 +884,17 @@ def build_outage_canceled_message(
     eco: dict[str, Any] | None,
     ouk: dict[str, Any] | None = None,
 ) -> str:
-    hrs = calculate_hours_off(dtek.get("schedule_today"))
     lines = [
         f"✅ <b>Отключение в {slot['start']} отменено</b>",
         "💡 По данным ДТЭК отключения не будет.",
-        f"📅 <b>Сегодня:</b> {format_slots(dtek.get('schedule_today'))} ({hrs:.1f} ч)",
+        "",
+        *format_day_visual_schedule(
+            "📅",
+            "Сегодня",
+            dtek.get("date_today"),
+            dtek.get("schedule_today") or [],
+            now_hour=datetime.now(KYIV_TZ).hour,
+        ),
     ]
     st_lines = _format_station_lines(eco, ouk)
     if st_lines:
@@ -815,11 +910,17 @@ def build_outage_rescheduled_message(
     eco: dict[str, Any] | None,
     ouk: dict[str, Any] | None = None,
 ) -> str:
-    hrs = calculate_hours_off(dtek.get("schedule_today"))
     lines = [
         "🔄 <b>Отключение перенесено</b>",
         f"🕒 Было: <b>{old_slot['start']}–{old_slot['end']}</b> → Стало: <b>{new_slot['start']}–{new_slot['end']}</b>",
-        f"📅 <b>Сегодня:</b> {format_slots(dtek.get('schedule_today'))} ({hrs:.1f} ч)",
+        "",
+        *format_day_visual_schedule(
+            "📅",
+            "Сегодня",
+            dtek.get("date_today"),
+            dtek.get("schedule_today") or [],
+            now_hour=datetime.now(KYIV_TZ).hour,
+        ),
     ]
     st_lines = _format_station_lines(eco, ouk)
     if st_lines:
@@ -938,7 +1039,7 @@ def build_dtek_change_message(
     if countdown:
         lines.append(countdown)
     lines.append("")
-    lines.extend(format_dtek_block(dtek, include_schedule=True))
+    lines.extend(format_dtek_block(dtek, include_schedule=True, now_kyiv=now))
 
     new_today_slots = dtek.get("schedule_today") or []
     if old_today_slots is not None and old_today_slots != new_today_slots:
@@ -961,14 +1062,12 @@ def build_dtek_change_message(
 
 def build_tomorrow_schedule_message(dtek: dict[str, Any]) -> str:
     slots = dtek.get("schedule_tomorrow") or []
-    hrs = calculate_hours_off(slots)
     queue_ru = translate_dtek_text(dtek.get("queue"))
     queue_str = f" ({queue_ru})" if queue_ru else ""
     return "\n".join([
         f"🗓 <b>График на завтра{queue_str}</b>",
         "",
-        f"📅 <b>Слоты:</b> {format_slots(slots)}",
-        f"⏱ <b>Всего без света завтра:</b> {hrs:.1f} ч",
+        *format_day_visual_schedule("🗓", "Завтра", dtek.get("date_tomorrow"), slots, now_hour=None),
     ])
 
 
