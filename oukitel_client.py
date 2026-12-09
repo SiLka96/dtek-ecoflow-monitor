@@ -172,6 +172,41 @@ def _parse_online_status(obj: dict[str, Any], default: bool = True) -> bool:
     return default
 
 
+OUKITEL_STALE_SEC = 2400
+OUKITEL_WAKE_IMMEDIATE_SEC = 90
+OUKITEL_WAKE_OUTAGE_SEC = 1200
+OUKITEL_WAKE_NORMAL_SEC = 1800
+
+
+def resolve_oukitel_wake_max_age_sec(
+    now_kyiv: Any,
+    *,
+    force_immediate: bool = False,
+    grid_transition: bool = False,
+    grid_is_off: bool = False,
+) -> int | None:
+    """
+    Decide how old OUKITEL cloud telemetry may be before sending high_frequency_reporting=1.
+    Every batchControlDevice write wakes the OUKITEL P1000 Plus MCU and lights up its LCD
+    for ~3-5 minutes, so automated cron runs must throttle wakes:
+      - Manual --force-report / --force-dtek: wake if >90s
+      - Night quiet hours (00:00-08:59 Kyiv): never wake automatically (keep LCD dark)
+      - Daytime grid transition (EcoFlow just switched ON<->OFF): wake immediately if >90s
+      - Daytime active outage (light OFF): wake at most once every 20 min (1200s)
+      - Daytime normal (light ON): wake at most once every 30 min (1800s)
+    """
+    if force_immediate:
+        return OUKITEL_WAKE_IMMEDIATE_SEC
+    hour = getattr(now_kyiv, "hour", 12)
+    if 0 <= hour < 9:
+        return None
+    if grid_transition:
+        return OUKITEL_WAKE_IMMEDIATE_SEC
+    if grid_is_off:
+        return OUKITEL_WAKE_OUTAGE_SEC
+    return OUKITEL_WAKE_NORMAL_SEC
+
+
 def _is_struct_switch_model(product_key: str | None, product_name: str | None) -> bool:
     pk = (product_key or "").strip().lower()
     pn = (product_name or "").strip().lower()
@@ -262,7 +297,7 @@ def parse_oukitel_telemetry(
     telemetry_age_sec: int | None = None
     if telemetry_ts_ms is not None:
         telemetry_age_sec = max(0, int(round(cur_sec - telemetry_ts_ms / 1000.0)))
-    is_stale = telemetry_age_sec is not None and telemetry_age_sec > 600
+    is_stale = telemetry_age_sec is not None and telemetry_age_sec > OUKITEL_STALE_SEC
 
     soc = _to_float(metrics.get("battery_percentage"))
     ac_in = _to_float(metrics.get("ac_input"))
@@ -568,7 +603,12 @@ class OukitelClient:
         except Exception:
             return False
 
-    def fetch_status(self, force_wake: bool = True) -> dict[str, Any]:
+    def fetch_status(
+        self,
+        force_wake: bool = True,
+        wake_max_age_sec: int | None = OUKITEL_WAKE_IMMEDIATE_SEC,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
         if not self.cfg.oukitel_active:
             return _offline_result(api_ok=False, error="OUKITEL не подключена")
 
@@ -590,19 +630,43 @@ class OukitelClient:
             if not pk or not dk:
                 return _offline_result(api_ok=True, reused_token=self.reused_token)
 
+            cur_ts = time.time() if now_ts is None else float(now_ts)
             attr_data = self._get_attributes(pk, dk)
-            parsed = parse_oukitel_telemetry(attr_data, device_online=is_online, reused_token=self.reused_token)
+            parsed = parse_oukitel_telemetry(
+                attr_data,
+                device_online=is_online,
+                reused_token=self.reused_token,
+                now_ts=cur_ts,
+            )
 
-            # Wake OUKITEL MCU to push fresh telemetry if cached shadow is older than 90s
+            # Wake OUKITEL MCU only when allowed by LCD-friendly schedule and cooldown
             age = parsed.get("telemetry_age_sec")
-            if force_wake and age is not None and age > 90:
+            can_wake = (
+                force_wake
+                and wake_max_age_sec is not None
+                and age is not None
+                and age > wake_max_age_sec
+            )
+            if can_wake and isinstance(self.state, dict):
+                last_wake_ts = (self.state.get("oukitel") or {}).get("last_wake_ts")
+                if last_wake_ts is not None:
+                    try:
+                        if (cur_ts - float(last_wake_ts)) < float(wake_max_age_sec):
+                            can_wake = False
+                    except (TypeError, ValueError):
+                        pass
+
+            if can_wake:
                 if self._trigger_live_telemetry(pk, dk, attr_data):
+                    if isinstance(self.state, dict):
+                        self.state.setdefault("oukitel", {})["last_wake_ts"] = cur_ts
                     time.sleep(3.5)
                     fresh_attr = self._get_attributes(pk, dk)
                     parsed = parse_oukitel_telemetry(
                         fresh_attr,
                         device_online=is_online,
                         reused_token=self.reused_token,
+                        now_ts=time.time() if now_ts is None else cur_ts + 3.5,
                     )
 
             parsed["token"] = self.token

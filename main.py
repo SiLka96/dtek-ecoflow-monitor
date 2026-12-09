@@ -12,7 +12,7 @@ from dtek_parser import fetch_dtek_status
 from dtek_tg_monitor import check_dtek_telegram_channel
 from ecoflow_client import EcoFlowClient
 from ecoflow_controller import apply_ecoflow_actions
-from oukitel_client import OukitelClient, apply_oukitel_actions
+from oukitel_client import OukitelClient, apply_oukitel_actions, resolve_oukitel_wake_max_age_sec
 from notifier import (
     build_dashboard_keyboard,
     build_dtek_change_message,
@@ -357,7 +357,20 @@ def main() -> int:
 
     # 1b. OUKITEL check when OUKITEL credentials are configured
     if cfg.oukitel_active:
-        ouk_data = OukitelClient(cfg, state=state).fetch_status()
+        ouk_wake_max_age = resolve_oukitel_wake_max_age_sec(
+            now_kyiv,
+            force_immediate=bool(args.force_report or args.force_dtek),
+            grid_transition=bool(eco_transition_to_off or eco_transition_to_on),
+            grid_is_off=bool(
+                (eco_data and eco_data.get("grid_status") == "off")
+                or state.get("effective_grid_status") == "off"
+            ),
+        )
+        ouk_data = OukitelClient(cfg, state=state).fetch_status(
+            force_wake=(ouk_wake_max_age is not None),
+            wake_max_age_sec=ouk_wake_max_age,
+            now_ts=now_ts,
+        )
         ouk_state = state.setdefault("oukitel", {})
         prev_ouk_grid = ouk_state.get("grid_status")
         curr_ouk_grid = ouk_data.get("grid_status", "offline")

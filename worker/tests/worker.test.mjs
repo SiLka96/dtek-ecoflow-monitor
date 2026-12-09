@@ -1898,6 +1898,24 @@ test("OUKITEL stale cache forces unknown & early-restoration slot guard prevents
   assert.equal(parsedStale.grid_status, "unknown");
   assert.ok(parsedStale.telemetry_age_sec >= 3599);
 
+  // 25-min old telemetry is NOT stale (<40 min threshold matching Python)
+  const age25Ms = String((nowSec - 1500) * 1000);
+  const parsed25 = parseOukitelTelemetry(
+    {
+      deviceData: {},
+      customizeTslInfo: [
+        { resourceCode: "battery_percentage", dataType: "INT", resourceValce: "98", createTime: age25Ms },
+        { resourceCode: "total_input_power", dataType: "INT", resourceValce: "45", createTime: age25Ms },
+        { resourceCode: "total_output_power", dataType: "INT", resourceValce: "45", createTime: age25Ms },
+      ],
+    },
+    true,
+    false,
+    nowSec
+  );
+  assert.equal(parsed25.is_stale, false);
+  assert.equal(parsed25.grid_status, "on");
+
   const cfgDual = loadConfig(
     baseEnv({
       ECOFLOW_ACCESS_KEY: "ak",

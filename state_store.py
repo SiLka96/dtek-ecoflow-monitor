@@ -83,6 +83,7 @@ def default_state() -> dict[str, Any]:
             "night_ac_off": False,
             "night_ac_auto_off": False,
             "night_ac_applied_date": None,
+            "last_wake_ts": None,
         },
     }
 
@@ -179,6 +180,15 @@ def merge_worker_flags(local_state: dict[str, Any], remote_state: dict[str, Any]
             local_ouk["token"] = remote_tok
             if remote_exp is not None:
                 local_ouk["token_expires_at"] = remote_exp
+        remote_wake = remote_ouk.get("last_wake_ts")
+        local_wake = local_ouk.get("last_wake_ts")
+        try:
+            r_wake_f = float(remote_wake) if remote_wake is not None else 0.0
+            l_wake_f = float(local_wake) if local_wake is not None else 0.0
+            if r_wake_f > l_wake_f:
+                local_ouk["last_wake_ts"] = remote_wake
+        except (TypeError, ValueError):
+            pass
     return merged
 
 

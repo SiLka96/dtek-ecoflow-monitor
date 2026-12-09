@@ -297,7 +297,7 @@ export function parseOukitelTelemetry(
   const telemetryTsMs = coreTs.length > 0 ? Math.max(...coreTs) : null;
   const telemetryAgeSec =
     telemetryTsMs !== null ? Math.max(0, Math.round(nowSec - telemetryTsMs / 1000)) : null;
-  const isStale = telemetryAgeSec !== null && telemetryAgeSec > 600;
+  const isStale = telemetryAgeSec !== null && telemetryAgeSec > 2400;
 
   const soc = toFloat(metrics.battery_percentage);
   const acIn = toFloat(metrics.ac_input);
@@ -577,13 +577,15 @@ export async function fetchOukitelStatus(cfg, state = null, fetchFn = fetch, for
     const attrData = await fetchAttrsWithSession(cfg, baseUrl, session, state, pk, dk, fetchFn);
     let parsed = parseOukitelTelemetry(attrData, isOnline, session.reused);
 
-    // Wake OUKITEL MCU to push fresh telemetry if cached shadow is older than 90s
+    // Wake OUKITEL MCU to push fresh telemetry only when explicitly requested (manual refresh/status)
     if (forceWake && parsed.telemetry_age_sec !== null && parsed.telemetry_age_sec > 90) {
       const woke = await triggerOukitelLiveTelemetry(baseUrl, session.token, pk, dk, attrData, fetchFn);
       if (woke) {
+        const wokeAt = Math.floor(Date.now() / 1000);
         await new Promise((r) => setTimeout(r, 2500));
         const freshAttr = await fetchAttrsWithSession(cfg, baseUrl, session, state, pk, dk, fetchFn);
         parsed = parseOukitelTelemetry(freshAttr, isOnline, session.reused);
+        parsed.last_wake_ts = wokeAt;
       }
     }
 

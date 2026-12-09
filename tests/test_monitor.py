@@ -38,6 +38,7 @@ from oukitel_client import (
     encrypt_oukitel_password,
     has_valid_oukitel_token,
     parse_oukitel_telemetry,
+    resolve_oukitel_wake_max_age_sec,
 )
 from state_store import StateStore, _merge_defaults, merge_worker_flags
 
@@ -1195,6 +1196,41 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(res_live["soc"], 57)
         self.assertEqual(res_live["grid_status"], "off")
         self.assertFalse(res_live["is_stale"])
+        self.assertEqual(st_tok["oukitel"]["last_wake_ts"], now_sec)
+
+        # 1b. LCD-friendly wake schedule: night never wakes, daytime throttles (30m normal / 20m outage), cooldown respected
+        self.assertIsNone(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 3, 15, tzinfo=KYIV_TZ)))
+        self.assertEqual(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 3, 15, tzinfo=KYIV_TZ), force_immediate=True), 90)
+        self.assertEqual(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ)), 1800)
+        self.assertEqual(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ), grid_is_off=True), 1200)
+        self.assertEqual(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ), grid_transition=True), 90)
+
+        # 25-min old telemetry is NOT stale (<40 min) and does not wake under 30-min normal budget
+        age25_ms = str(int((now_sec - 1500) * 1000))
+        attr_25m = {
+            "deviceData": {},
+            "customizeTslInfo": [
+                {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "98", "createTime": age25_ms},
+                {"resourceCode": "total_input_power", "dataType": "INT", "resourceValce": "45", "createTime": age25_ms},
+                {"resourceCode": "total_output_power", "dataType": "INT", "resourceValce": "45", "createTime": age25_ms},
+                {"resourceCode": "high_frequency_reporting", "dataType": "ENUM", "resourceValce": "0", "createTime": age25_ms},
+            ],
+        }
+        p_25m = parse_oukitel_telemetry(attr_25m, device_online=True, now_ts=now_sec)
+        self.assertFalse(p_25m["is_stale"])
+        self.assertEqual(p_25m["grid_status"], "on")
+
+        # Hard cooldown: even if shadow is still stale (3600s), recent last_wake_ts (600s ago) blocks repeat wake
+        hfr_sent.clear()
+        attr_calls = 0
+        st_cool = _merge_defaults({"oukitel": {"token": "tok", "token_expires_at": future_exp, "last_wake_ts": now_sec - 600}})
+        with (
+            patch("oukitel_client.requests.request", side_effect=fake_wake_req),
+            patch("oukitel_client.time.sleep", return_value=None),
+        ):
+            OukitelClient(cfg_ouk, state=st_cool).fetch_status(force_wake=True, wake_max_age_sec=1800, now_ts=now_sec)
+            OukitelClient(cfg_ouk, state=st_cool).fetch_status(force_wake=False, wake_max_age_sec=None, now_ts=now_sec)
+        self.assertEqual(hfr_sent, [])
 
         # 2. Early-restoration slot guard: station proved "on" at 16:15 inside 12:30-16:30 slot,
         # then went "unknown" at 16:25 while DTEK still says "stabilization" -> MUST stay "on"!

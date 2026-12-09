@@ -173,14 +173,14 @@ async function syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn) {
   return state.pinned_message_id;
 }
 
-async function pollActiveStations(cfg, state, fetchFn) {
+async function pollActiveStations(cfg, state, fetchFn, { wakeOukitel = false } = {}) {
   let ecoData = null;
   let oukData = null;
   if (cfg.ecoflowActive) {
     ecoData = await fetchEcoFlowStatus(cfg, fetchFn, state);
   }
   if (cfg.oukitelActive) {
-    oukData = await fetchOukitelStatus(cfg, state, fetchFn);
+    oukData = await fetchOukitelStatus(cfg, state, fetchFn, wakeOukitel);
   }
   return { ecoData, oukData };
 }
@@ -263,6 +263,12 @@ function applyStationSnapshotToState(state, ecoData, oukData) {
         }
       }
     }
+    if (oukData.last_wake_ts !== null && oukData.last_wake_ts !== undefined) {
+      const prevWake = Number(state.oukitel.last_wake_ts ?? 0);
+      if (Number(oukData.last_wake_ts) > prevWake) {
+        state.oukitel.last_wake_ts = oukData.last_wake_ts;
+      }
+    }
   }
 }
 
@@ -331,7 +337,7 @@ async function handleChargePreset(cfg, modeName, fetchFn) {
   if (ecoData?.api_ok) {
     ecoData.slow_chg_watts = watts;
   }
-  const oukData = cfg.oukitelActive ? await fetchOukitelStatus(cfg, preForOuk, fetchFn) : null;
+  const oukData = cfg.oukitelActive ? await fetchOukitelStatus(cfg, preForOuk, fetchFn, false) : null;
   const { state } = await updateState(
     cfg,
     (s) => {
@@ -395,7 +401,7 @@ async function handleOukitelChargePreset(cfg, pct, fetchFn) {
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const oukData = await fetchOukitelStatus(cfg, preState, fetchFn);
+  const oukData = await fetchOukitelStatus(cfg, preState, fetchFn, false);
   if (oukData.api_ok) {
     oukData.ac_chg_limit = cmdRes.ac_chg_limit;
   }
@@ -877,7 +883,7 @@ async function handleOukitelPortConfirm(cfg, cqId, messageId, port, fetchFn) {
   }
 
   const prevOukToken = state.oukitel?.token || null;
-  const oukData = await fetchOukitelStatus(cfg, state, fetchFn);
+  const oukData = await fetchOukitelStatus(cfg, state, fetchFn, false);
   const persistTokenIfChanged = async () => {
     const curTok = state.oukitel?.token;
     if (curTok && curTok !== prevOukToken) {
@@ -990,7 +996,7 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
   if (data === "cb:refresh_stations") {
     const preState = await loadState(cfg, fetchFn);
     const beforeMeta = structuredClone(preState);
-    const { ecoData, oukData } = await pollActiveStations(cfg, preState, fetchFn);
+    const { ecoData, oukData } = await pollActiveStations(cfg, preState, fetchFn, { wakeOukitel: true });
     applyStationSnapshotToState(preState, ecoData, oukData);
     await syncPinnedDashboard(cfg, preState, ecoData, oukData, fetchFn);
     const state = await persistDashboardAndStationDiff(
@@ -1185,7 +1191,7 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
     }
 
     ecoData.ac_enabled = targetAc;
-    const oukData = cfg.oukitelActive ? await fetchOukitelStatus(cfg, state, fetchFn) : null;
+    const oukData = cfg.oukitelActive ? await fetchOukitelStatus(cfg, state, fetchFn, false) : null;
     const { state: updated } = await updateState(
       cfg,
       (s) => {
@@ -1301,7 +1307,7 @@ async function handleSlashCommand(cfg, message, fetchFn) {
 
   if (cmd === "status") {
     let state = await loadState(cfg, fetchFn);
-    const { ecoData, oukData } = await pollActiveStations(cfg, state, fetchFn);
+    const { ecoData, oukData } = await pollActiveStations(cfg, state, fetchFn, { wakeOukitel: true });
     if (ecoData || oukData) {
       const res = await updateState(
         cfg,
@@ -1327,7 +1333,7 @@ async function handleSlashCommand(cfg, message, fetchFn) {
   if (cmd === "panel") {
     const state = await loadState(cfg, fetchFn);
     const beforeMeta = structuredClone(state);
-    const { ecoData, oukData } = await pollActiveStations(cfg, state, fetchFn);
+    const { ecoData, oukData } = await pollActiveStations(cfg, state, fetchFn, { wakeOukitel: true });
     applyStationSnapshotToState(state, ecoData, oukData);
     const pinnedId = await syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn);
     await persistDashboardAndStationDiff(cfg, beforeMeta, state, ecoData, oukData, fetchFn);

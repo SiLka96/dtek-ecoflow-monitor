@@ -74,6 +74,7 @@ export function defaultState() {
       night_ac_off: false,
       night_ac_auto_off: false,
       night_ac_applied_date: null,
+      last_wake_ts: null,
     },
   };
 }
