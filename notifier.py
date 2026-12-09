@@ -201,16 +201,56 @@ def resolve_effective_grid(
     return "unavailable"
 
 
-def _short_dur(minutes: int | None) -> str:
-    if minutes is None or minutes < 0:
-        return "?"
-    total = int(minutes)
-    hrs, mins = divmod(total, 60)
-    if hrs > 0 and mins > 0:
-        return f"{hrs}ч {mins}м"
-    if hrs > 0:
-        return f"{hrs}ч"
-    return f"{mins}м"
+_MONTHS_GEN = (
+    "",
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
+
+
+def _plural_raz(n: int) -> str:
+    n_abs = abs(int(n))
+    if 11 <= (n_abs % 100) <= 14:
+        return "раз"
+    if (n_abs % 10) in (2, 3, 4):
+        return "раза"
+    return "раз"
+
+
+def _format_human_date(date_str: str | None) -> str:
+    if not date_str or not isinstance(date_str, str):
+        return ""
+    parts = date_str.strip().split("-")
+    if len(parts) != 3:
+        return ""
+    try:
+        m = int(parts[1])
+        d = int(parts[2])
+    except ValueError:
+        return ""
+    if 1 <= m <= 12 and 1 <= d <= 31:
+        return f", {d} {_MONTHS_GEN[m]}"
+    return ""
+
+
+def _calculate_minutes_off(slots: list[dict[str, str]] | None) -> int:
+    total = 0
+    for s in slots or []:
+        sm = _slot_hhmm_to_min(s.get("start", ""))
+        em = _slot_hhmm_to_min(s.get("end", ""))
+        if sm is not None and em is not None and em > sm:
+            total += em - sm
+    return total
 
 
 def format_ecoflow_line(
@@ -222,7 +262,7 @@ def format_ecoflow_line(
         return ""
     gs = eco.get("grid_status")
     if gs == "offline":
-        return "📡 <b>EcoFlow:</b> нет связи"
+        return "📡 <b>EcoFlow:</b> нет связи с облаком"
 
     soc = eco.get("soc")
     soc_str = f"{soc}%" if soc is not None else "?%"
@@ -234,22 +274,27 @@ def format_ecoflow_line(
 
     eff_gs = effective_grid if gs == "unknown" and effective_grid in ("on", "off") else gs
     if eff_gs == "off":
-        tail = f" (~{_short_dur(rem)})" if rem is not None else ""
-        src_tag = f"АКБ{tail}"
+        src_phrase = "работает от батареи"
     elif eff_gs == "unknown":
-        src_tag = "ожидание"
+        src_phrase = "в ожидании"
     else:
-        src_tag = f"{vol:.0f} В" if (include_voltage and vol is not None) else "сеть"
-    head = f"🔋 <b>EcoFlow:</b> <b>{soc_str}</b> · {src_tag}"
+        src_phrase = f"от сети ({vol:.0f} В)" if (include_voltage and vol is not None) else "от сети"
+    head = f"🔋 <b>EcoFlow: {soc_str}</b> · {src_phrase}"
 
     details: list[str] = []
-    if eff_gs != "off" and w_in is not None and w_in > 5:
-        rem_chg = f" (~{_short_dur(rem)})" if rem is not None else ""
-        details.append(f"📥 {w_in} Вт{rem_chg}")
-    if w_out is not None:
-        details.append(f"📤 {w_out} Вт")
-    if ac_on is not None:
-        details.append("220В вкл" if int(ac_on) == 1 else "220В выкл")
+    if eff_gs == "off":
+        if w_out is not None:
+            details.append(f"нагрузка {w_out} Вт" if w_out > 0 else "без нагрузки")
+        if rem is not None:
+            details.append(f"хватит на ~{format_duration_minutes(rem)}")
+    else:
+        if w_in is not None and w_in > 5 and (soc is None or int(soc) < 99):
+            rem_chg = f", ~{format_duration_minutes(rem)}" if rem is not None else ""
+            details.append(f"заряжается ({w_in} Вт){rem_chg}")
+        elif w_out is not None:
+            details.append(f"нагрузка {w_out} Вт" if w_out > 0 else "без нагрузки")
+        if ac_on is not None and int(ac_on) == 1:
+            details.append("розетки 220В вкл")
     temp_c = eco.get("temp_c")
     if temp_c is not None:
         t_i = int(temp_c)
@@ -266,7 +311,7 @@ def format_oukitel_line(
         return ""
     gs = ouk.get("grid_status")
     if gs == "offline":
-        return "📡 <b>OUKITEL:</b> нет связи"
+        return "📡 <b>OUKITEL:</b> нет связи с облаком"
 
     soc = ouk.get("soc")
     soc_str = f"{soc}%" if soc is not None else "?%"
@@ -277,29 +322,34 @@ def format_oukitel_line(
 
     eff_gs = effective_grid if gs == "unknown" and effective_grid in ("on", "off") else gs
     if eff_gs == "off":
-        tail = f" (~{_short_dur(rem)})" if rem is not None else ""
-        src_tag = f"АКБ{tail}"
+        src_phrase = "работает от батареи"
     elif gs == "unknown" and eff_gs != "on":
-        src_tag = "ожидание"
+        src_phrase = "в ожидании"
     else:
-        src_tag = "сеть"
-    head = f"🔋 <b>OUKITEL:</b> <b>{soc_str}</b> · {src_tag}"
+        src_phrase = "от сети"
+    head = f"🔋 <b>OUKITEL: {soc_str}</b> · {src_phrase}"
 
     details: list[str] = []
-    if eff_gs == "on" and w_in is not None and w_in > 5:
-        rem_chg = f" (~{_short_dur(rem)})" if rem is not None else ""
-        details.append(f"📥 {w_in} Вт{rem_chg}")
-    if w_out is not None and (gs != "unknown" or w_out > 0):
-        details.append(f"📤 {w_out} Вт")
-    if ac_on is not None:
-        details.append("220В вкл" if int(ac_on) == 1 else "220В выкл")
+    if eff_gs == "off":
+        if w_out is not None:
+            details.append(f"нагрузка {w_out} Вт" if w_out > 0 else "без нагрузки")
+        if rem is not None:
+            details.append(f"хватит на ~{format_duration_minutes(rem)}")
+    else:
+        if eff_gs == "on" and w_in is not None and w_in > 5 and (soc is None or int(soc) < 99):
+            rem_chg = f", ~{format_duration_minutes(rem)}" if rem is not None else ""
+            details.append(f"заряжается ({w_in} Вт){rem_chg}")
+        elif w_out is not None and (gs != "unknown" or w_out > 0):
+            details.append(f"нагрузка {w_out} Вт" if w_out > 0 else "без нагрузки")
+        if ac_on is not None and int(ac_on) == 1:
+            details.append("розетки 220В вкл")
     temp_c = ouk.get("temp_c")
     if temp_c is not None:
         t_i = int(temp_c)
         details.append(f"{'🔥' if t_i >= 45 else '🌡'} {t_i}°C")
     if ouk.get("is_stale") and ouk.get("telemetry_age_sec"):
         age_min = max(1, int(round(float(ouk["telemetry_age_sec"]) / 60.0)))
-        details.append(f"⚠️ ~{age_min}м")
+        details.append(f"обновлено ~{age_min} мин назад")
     return f"{head}\n{' · '.join(details)}" if details else head
 
 
@@ -331,15 +381,6 @@ def _format_station_lines(
     return lines
 
 
-def _format_short_date_suffix(date_str: str | None) -> str:
-    if not date_str or not isinstance(date_str, str):
-        return ""
-    parts = date_str.strip().split("-")
-    if len(parts) == 3 and len(parts[1]) == 2 and len(parts[2]) == 2:
-        return f" · {parts[2]}.{parts[1]}"
-    return ""
-
-
 def _slot_hhmm_to_min(hhmm: str) -> int | None:
     s = str(hhmm or "").strip()
     if s == "24:00":
@@ -360,55 +401,43 @@ def format_day_visual_schedule(
     date_str: str | None,
     slots: list[dict[str, str]] | None,
     now_hour: int | None = None,
+    now_minute: int = 0,
 ) -> list[str]:
     slot_list = slots or []
-    off_mask = [False] * 1440
+    human_date = _format_human_date(date_str)
+    header_line = f"{icon} <b>{day_title}{human_date}</b>"
+    if not slot_list:
+        return [header_line, "<blockquote>✨ По графику весь день со светом</blockquote>"]
+
+    total_off_min = _calculate_minutes_off(slot_list)
+    total_str = format_duration_minutes(total_off_min)
+    cur_min = (now_hour * 60 + int(now_minute)) if now_hour is not None else None
+
+    card_lines: list[str] = [f"Отключения (всего <b>{total_str}</b>):"]
     for s in slot_list:
-        sm = _slot_hhmm_to_min(s.get("start", ""))
-        em = _slot_hhmm_to_min(s.get("end", ""))
-        if sm is None or em is None or em <= sm:
-            continue
-        for m in range(sm, em):
-            off_mask[m] = True
-
-    cells: list[str] = []
-    for h in range(24):
-        off_mins = sum(1 for m in off_mask[h * 60 : (h + 1) * 60] if m)
-        is_now = now_hour is not None and h == now_hour
-        if off_mins == 0:
-            cells.append("🟢" if is_now else "🟩")
-        elif off_mins >= 55:
-            cells.append("🔴" if is_now else "🟥")
+        st = s.get("start", "")
+        en = s.get("end", "")
+        sm = _slot_hhmm_to_min(st)
+        em = _slot_hhmm_to_min(en)
+        dur_str = format_duration_minutes(max(1, em - sm)) if (sm is not None and em is not None and em > sm) else ""
+        if cur_min is not None and em is not None and cur_min >= em:
+            tail = f" · <i>{dur_str} (прошло)</i>" if dur_str else " · <i>прошло</i>"
+            card_lines.append(f"• ✓ {st}–{en}{tail}")
+        elif cur_min is not None and sm is not None and em is not None and sm <= cur_min < em:
+            tail = f" · <i>{dur_str} (сейчас)</i>" if dur_str else " · <i>сейчас</i>"
+            card_lines.append(f"• 🔴 <b>{st}–{en}</b>{tail}")
         else:
-            cells.append("🟠" if is_now else "🟧")
+            tail = f" · <i>на {dur_str}</i>" if dur_str else ""
+            card_lines.append(f"• <b>{st}–{en}</b>{tail}")
 
-    date_suffix = _format_short_date_suffix(date_str)
-    hrs_off = calculate_hours_off(slot_list)
-    hrs_on = max(0.0, round(24.0 - hrs_off, 1))
-
-    card_lines: list[str] = [
-        f"🟢 Свет <b>{hrs_on:.1f} ч</b> · 🔴 Нет <b>{hrs_off:.1f} ч</b>"
-        if slot_list
-        else "🟢 Весь день со светом (<b>24.0 ч</b>)",
-        f"<code>00–06</code> {''.join(cells[0:6])}",
-        f"<code>06–12</code> {''.join(cells[6:12])}",
-        f"<code>12–18</code> {''.join(cells[12:18])}",
-        f"<code>18–24</code> {''.join(cells[18:24])}",
-    ]
-    for i in range(0, len(slot_list), 2):
-        pair = " · ".join(f"{s['start']}–{s['end']}" for s in slot_list[i : i + 2])
-        card_lines.append(f"🔌 <b>{pair}</b>")
-
-    return [
-        f"{icon} <b>{day_title}{date_suffix}</b>",
-        "<blockquote>" + "\n".join(card_lines) + "</blockquote>",
-    ]
+    return [header_line, "<blockquote>" + "\n".join(card_lines) + "</blockquote>"]
 
 
 def format_dtek_block(
     dtek: dict[str, Any] | None,
     include_schedule: bool = True,
     now_kyiv: datetime | None = None,
+    compact_on_header: bool = False,
 ) -> list[str]:
     if not dtek:
         return ["⚡ <b>ДТЭК:</b> нет данных"]
@@ -427,13 +456,19 @@ def format_dtek_block(
             lines.append("")
             lines.extend(
                 format_day_visual_schedule(
-                    "📅", "Сегодня (кэш)", dtek.get("date_today"), today_slots, now_hour=now.hour
+                    "📅",
+                    "Сегодня (кэш)",
+                    dtek.get("date_today"),
+                    today_slots,
+                    now_hour=now.hour,
+                    now_minute=now.minute,
                 )
             )
         return lines
 
     src_note = " <i>(резервное зеркало)</i>" if is_mirror else (" <i>(кэш)</i>" if is_cached else "")
-    lines = [f"⚡ <b>ДТЭК:</b> {status_to_ru(status)}{queue_suffix}{src_note}"]
+    status_label = "по графику" if (status == "on" and compact_on_header) else status_to_ru(status)
+    lines = [f"⚡ <b>ДТЭК:</b> {status_label}{queue_suffix}{src_note}"]
     reason = translate_dtek_text(dtek.get("reason_ua"))
     if reason and reason.lower() != status_to_ru(status).lower():
         lines.append(f"📝 <b>Детали:</b> {reason}")
@@ -451,7 +486,12 @@ def format_dtek_block(
         lines.append("")
         lines.extend(
             format_day_visual_schedule(
-                "📅", "Сегодня", dtek.get("date_today"), today_slots, now_hour=now.hour
+                "📅",
+                "Сегодня",
+                dtek.get("date_today"),
+                today_slots,
+                now_hour=now.hour,
+                now_minute=now.minute,
             )
         )
         tomorrow_slots = dtek.get("schedule_tomorrow")
@@ -626,8 +666,8 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
         lines.append("⏸ <b>Авто-режим на паузе</b>")
     if state.get("economy_mode"):
         in_night = now_kyiv.hour >= 23 or now_kyiv.hour < 6
-        phase = "ночной заряд" if in_night else "пауза днём"
-        lines.append(f"💸 <b>Экономия 23–06:</b> {phase}")
+        phase = "ночная зарядка" if in_night else "днём зарядка на паузе"
+        lines.append(f"💸 <b>Режим экономии:</b> {phase}")
 
     night_stations: list[str] = []
     if (state.get("oukitel") or {}).get("night_ac_off"):
@@ -635,7 +675,7 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
     if ((state.get("ecoflow") or {}).get("auto_ctrl") or {}).get("night_ac_off"):
         night_stations.append("EcoFlow")
     if night_stations:
-        lines.append(f"🌙 <b>Ночь 220В:</b> {', '.join(night_stations)}")
+        lines.append(f"🌙 <b>Ночное откл. розеток:</b> {', '.join(night_stations)}")
 
     for label, raw_exp in (
         ("Oukitel", (state.get("oukitel") or {}).get("ac_timer_off_at")),
@@ -646,7 +686,7 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
                 exp_f = float(raw_exp)
                 if exp_f > now_ts:
                     u_str = datetime.fromtimestamp(exp_f, KYIV_TZ).strftime("%H:%M")
-                    lines.append(f"⏱ <b>Таймер {label}:</b> выкл в {u_str}")
+                    lines.append(f"⏱ <b>Таймер розеток {label}:</b> выкл в {u_str}")
             except (TypeError, ValueError):
                 pass
 
@@ -684,12 +724,16 @@ def _format_control_status_lines(state: dict[str, Any] | None, now_kyiv: datetim
                         pass
         y_cnt = int(stats.get("yesterday_count") or 0)
         y_min = int(stats.get("yesterday_minutes") or 0)
+        stat_lines: list[str] = []
         if t_cnt > 0 or t_min > 0:
-            lines.append(f"📊 Сегодня: <b>{t_cnt} откл.</b> ({_short_dur(t_min)})")
+            stat_lines.append(f"• Сегодня — <b>{t_cnt} {_plural_raz(t_cnt)}</b> ({format_duration_minutes(t_min)})")
         elif stats.get("date") and (y_cnt > 0 or y_min > 0):
-            lines.append("📊 Сегодня: <b>без отключений</b>")
+            stat_lines.append("• Сегодня — без отключений")
         if y_cnt > 0 or y_min > 0:
-            lines.append(f"📊 Вчера: <b>{y_cnt} откл.</b> ({_short_dur(y_min)})")
+            stat_lines.append(f"• Вчера — <b>{y_cnt} {_plural_raz(y_cnt)}</b> ({format_duration_minutes(y_min)})")
+        if stat_lines:
+            lines.append("📊 <b>Фактически отключали:</b>")
+            lines.extend(stat_lines)
 
     return lines
 
@@ -732,10 +776,11 @@ def build_pinned_dashboard(
     if countdown:
         lines.append(countdown)
     lines.append("")
-    lines.extend(format_dtek_block(dtek, include_schedule=True, now_kyiv=now))
+    lines.extend(format_dtek_block(dtek, include_schedule=True, now_kyiv=now, compact_on_header=True))
 
     if dtek and not dtek.get("schedule_tomorrow") and dtek_status != "dtek_unavailable":
-        lines.append("🗓 <b>Завтра:</b> ещё не опубликован")
+        lines.append("")
+        lines.append("🗓 <b>Завтра:</b> график ещё не опубликовали")
 
     station_lines = (
         _format_station_lines(eco, ouk, include_voltage=True, effective_grid=eff_grid)
@@ -753,7 +798,7 @@ def build_pinned_dashboard(
         lines.extend(ctrl_lines)
 
     lines.append("")
-    lines.append(f"🕒 <i>Обновлено: {now.strftime('%d.%m %H:%M')}</i>")
+    lines.append(f"🕒 <i>Обновлено: {now.strftime('%d.%m в %H:%M')}</i>")
     return "\n".join(lines)
 
 
@@ -821,7 +866,8 @@ def build_pre_outage_warning(
         f"🕒 Слот: <b>{slot['start']} – {slot['end']}</b> (свет вернётся ~{slot['end']})",
     ]
     if dtek.get("schedule_today"):
-        lines.append(f"📅 <b>Сегодня:</b> {format_slots(dtek['schedule_today'])} ({hrs:.1f} ч)")
+        dur_t = format_duration_minutes(_calculate_minutes_off(dtek["schedule_today"]))
+        lines.append(f"📅 <b>Сегодня:</b> {format_slots(dtek['schedule_today'])} ({dur_t})")
     st_lines = _format_station_lines(eco, ouk)
     if st_lines:
         lines.append("")
@@ -1044,12 +1090,14 @@ def build_dtek_change_message(
         diff_lines = compute_schedule_diff(old_today_slots, new_today_slots)
         if diff_lines:
             lines.extend(["", *diff_lines])
-        old_hrs = calculate_hours_off(old_today_slots)
-        new_hrs = calculate_hours_off(new_today_slots)
-        if old_hrs != new_hrs:
-            lines.append(f"⏱ <b>Всего без света сегодня:</b> {new_hrs:.1f} ч (было {old_hrs:.1f} ч)")
+        old_min = _calculate_minutes_off(old_today_slots)
+        new_min = _calculate_minutes_off(new_today_slots)
+        if old_min != new_min:
+            lines.append(
+                f"⏱ <b>Всего без света сегодня:</b> {format_duration_minutes(new_min)} (было {format_duration_minutes(old_min)})"
+            )
         else:
-            lines.append(f"⏱ <b>Всего без света сегодня:</b> {new_hrs:.1f} ч")
+            lines.append(f"⏱ <b>Всего без света сегодня:</b> {format_duration_minutes(new_min)}")
 
     st_lines = _format_station_lines(eco, ouk)
     if st_lines:

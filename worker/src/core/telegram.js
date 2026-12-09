@@ -222,21 +222,56 @@ export function resolveEffectiveGrid(mode, dtek, eco = null, ouk = null, suppres
   return "unavailable";
 }
 
-function shortDur(minutes) {
-  if (minutes === null || minutes === undefined || Number(minutes) < 0) return "?";
-  const total = Math.trunc(Number(minutes));
-  const hrs = Math.floor(total / 60);
-  const mins = total % 60;
-  if (hrs > 0 && mins > 0) return `${hrs}ч ${mins}м`;
-  if (hrs > 0) return `${hrs}ч`;
-  return `${mins}м`;
+const MONTHS_GEN = [
+  "",
+  "января",
+  "февраля",
+  "марта",
+  "апреля",
+  "мая",
+  "июня",
+  "июля",
+  "августа",
+  "сентября",
+  "октября",
+  "ноября",
+  "декабря",
+];
+
+function pluralRaz(n) {
+  const nAbs = Math.abs(Math.trunc(Number(n) || 0));
+  if (nAbs % 100 >= 11 && nAbs % 100 <= 14) return "раз";
+  if ([2, 3, 4].includes(nAbs % 10)) return "раза";
+  return "раз";
+}
+
+function formatHumanDate(dateStr) {
+  if (!dateStr || typeof dateStr !== "string") return "";
+  const parts = dateStr.trim().split("-");
+  if (parts.length !== 3) return "";
+  const m = Number.parseInt(parts[1], 10);
+  const d = Number.parseInt(parts[2], 10);
+  if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+    return `, ${d} ${MONTHS_GEN[m]}`;
+  }
+  return "";
+}
+
+function calculateMinutesOff(slots) {
+  let total = 0;
+  for (const s of Array.isArray(slots) ? slots : []) {
+    const sm = slotHhmmToMin(s?.start);
+    const em = slotHhmmToMin(s?.end);
+    if (sm !== null && em !== null && em > sm) total += em - sm;
+  }
+  return total;
 }
 
 export function formatEcoflowLine(eco, includeVoltage = false, effectiveGrid = null) {
   if (!eco) return "";
   const gs = eco.grid_status;
   if (gs === "offline") {
-    return "📡 <b>EcoFlow:</b> нет связи";
+    return "📡 <b>EcoFlow:</b> нет связи с облаком";
   }
   const socStr = eco.soc !== null && eco.soc !== undefined ? `${eco.soc}%` : "?%";
   const wIn = eco.watts_in;
@@ -246,27 +281,34 @@ export function formatEcoflowLine(eco, includeVoltage = false, effectiveGrid = n
   const acOn = eco.ac_enabled;
 
   const effGs = gs === "unknown" && (effectiveGrid === "on" || effectiveGrid === "off") ? effectiveGrid : gs;
-  let srcTag;
+  let srcPhrase;
   if (effGs === "off") {
-    const tail = rem !== null && rem !== undefined ? ` (~${shortDur(rem)})` : "";
-    srcTag = `АКБ${tail}`;
+    srcPhrase = "работает от батареи";
   } else if (effGs === "unknown") {
-    srcTag = "ожидание";
+    srcPhrase = "в ожидании";
   } else {
-    srcTag = includeVoltage && vol !== null && vol !== undefined ? `${Math.round(vol)} В` : "сеть";
+    srcPhrase = includeVoltage && vol !== null && vol !== undefined ? `от сети (${Math.round(vol)} В)` : "от сети";
   }
-  const head = `🔋 <b>EcoFlow:</b> <b>${socStr}</b> · ${srcTag}`;
+  const head = `🔋 <b>EcoFlow: ${socStr}</b> · ${srcPhrase}`;
 
   const details = [];
-  if (effGs !== "off" && wIn !== null && wIn !== undefined && wIn > 5) {
-    const remChg = rem !== null && rem !== undefined ? ` (~${shortDur(rem)})` : "";
-    details.push(`📥 ${wIn} Вт${remChg}`);
-  }
-  if (wOut !== null && wOut !== undefined) {
-    details.push(`📤 ${wOut} Вт`);
-  }
-  if (acOn !== null && acOn !== undefined) {
-    details.push(Number(acOn) === 1 ? "220В вкл" : "220В выкл");
+  if (effGs === "off") {
+    if (wOut !== null && wOut !== undefined) {
+      details.push(wOut > 0 ? `нагрузка ${wOut} Вт` : "без нагрузки");
+    }
+    if (rem !== null && rem !== undefined) {
+      details.push(`хватит на ~${formatDurationMinutes(rem)}`);
+    }
+  } else {
+    if (wIn !== null && wIn !== undefined && wIn > 5 && (eco.soc === null || eco.soc === undefined || Number(eco.soc) < 99)) {
+      const remChg = rem !== null && rem !== undefined ? `, ~${formatDurationMinutes(rem)}` : "";
+      details.push(`заряжается (${wIn} Вт)${remChg}`);
+    } else if (wOut !== null && wOut !== undefined) {
+      details.push(wOut > 0 ? `нагрузка ${wOut} Вт` : "без нагрузки");
+    }
+    if (acOn !== null && acOn !== undefined && Number(acOn) === 1) {
+      details.push("розетки 220В вкл");
+    }
   }
   if (eco.temp_c !== null && eco.temp_c !== undefined) {
     const ti = Math.round(Number(eco.temp_c));
@@ -279,7 +321,7 @@ export function formatOukitelLine(ouk, includeVoltage = false, effectiveGrid = n
   if (!ouk) return "";
   const gs = ouk.grid_status;
   if (gs === "offline") {
-    return "📡 <b>OUKITEL:</b> нет связи";
+    return "📡 <b>OUKITEL:</b> нет связи с облаком";
   }
   const socStr = ouk.soc !== null && ouk.soc !== undefined ? `${ouk.soc}%` : "?%";
   const wIn = ouk.watts_in;
@@ -288,27 +330,34 @@ export function formatOukitelLine(ouk, includeVoltage = false, effectiveGrid = n
   const acOn = ouk.ac_enabled;
 
   const effGs = gs === "unknown" && (effectiveGrid === "on" || effectiveGrid === "off") ? effectiveGrid : gs;
-  let srcTag;
+  let srcPhrase;
   if (effGs === "off") {
-    const tail = rem !== null && rem !== undefined ? ` (~${shortDur(rem)})` : "";
-    srcTag = `АКБ${tail}`;
+    srcPhrase = "работает от батареи";
   } else if (gs === "unknown" && effGs !== "on") {
-    srcTag = "ожидание";
+    srcPhrase = "в ожидании";
   } else {
-    srcTag = "сеть";
+    srcPhrase = "от сети";
   }
-  const head = `🔋 <b>OUKITEL:</b> <b>${socStr}</b> · ${srcTag}`;
+  const head = `🔋 <b>OUKITEL: ${socStr}</b> · ${srcPhrase}`;
 
   const details = [];
-  if (effGs === "on" && wIn !== null && wIn !== undefined && wIn > 5) {
-    const remChg = rem !== null && rem !== undefined ? ` (~${shortDur(rem)})` : "";
-    details.push(`📥 ${wIn} Вт${remChg}`);
-  }
-  if (wOut !== null && wOut !== undefined && (gs !== "unknown" || wOut > 0)) {
-    details.push(`📤 ${wOut} Вт`);
-  }
-  if (acOn !== null && acOn !== undefined) {
-    details.push(Number(acOn) === 1 ? "220В вкл" : "220В выкл");
+  if (effGs === "off") {
+    if (wOut !== null && wOut !== undefined) {
+      details.push(wOut > 0 ? `нагрузка ${wOut} Вт` : "без нагрузки");
+    }
+    if (rem !== null && rem !== undefined) {
+      details.push(`хватит на ~${formatDurationMinutes(rem)}`);
+    }
+  } else {
+    if (effGs === "on" && wIn !== null && wIn !== undefined && wIn > 5 && (ouk.soc === null || ouk.soc === undefined || Number(ouk.soc) < 99)) {
+      const remChg = rem !== null && rem !== undefined ? `, ~${formatDurationMinutes(rem)}` : "";
+      details.push(`заряжается (${wIn} Вт)${remChg}`);
+    } else if (wOut !== null && wOut !== undefined && (gs !== "unknown" || wOut > 0)) {
+      details.push(wOut > 0 ? `нагрузка ${wOut} Вт` : "без нагрузки");
+    }
+    if (acOn !== null && acOn !== undefined && Number(acOn) === 1) {
+      details.push("розетки 220В вкл");
+    }
   }
   if (ouk.temp_c !== null && ouk.temp_c !== undefined) {
     const ti = Math.round(Number(ouk.temp_c));
@@ -316,7 +365,7 @@ export function formatOukitelLine(ouk, includeVoltage = false, effectiveGrid = n
   }
   if (ouk.is_stale && ouk.telemetry_age_sec) {
     const ageMin = Math.max(1, Math.round(Number(ouk.telemetry_age_sec) / 60));
-    details.push(`⚠️ ~${ageMin}м`);
+    details.push(`обновлено ~${ageMin} мин назад`);
   }
   return details.length > 0 ? `${head}\n${details.join(" · ")}` : head;
 }
@@ -327,15 +376,6 @@ function pickPrimaryStation(eco, ouk) {
   if (eco && eco.grid_status !== "offline") return eco;
   if (ouk && ouk.grid_status !== "offline") return ouk;
   return eco || ouk || null;
-}
-
-function formatShortDateSuffix(dateStr) {
-  if (!dateStr || typeof dateStr !== "string") return "";
-  const parts = dateStr.trim().split("-");
-  if (parts.length === 3 && parts[1].length === 2 && parts[2].length === 2) {
-    return ` · ${parts[2]}.${parts[1]}`;
-  }
-  return "";
 }
 
 function slotHhmmToMin(hhmm) {
@@ -349,62 +389,45 @@ function slotHhmmToMin(hhmm) {
   return Math.max(0, Math.min(1440, h * 60 + m));
 }
 
-export function formatDayVisualSchedule(icon, dayTitle, dateStr, slots, nowHour = null) {
+export function formatDayVisualSchedule(icon, dayTitle, dateStr, slots, nowHour = null, nowMinute = 0) {
   const slotList = Array.isArray(slots) ? slots : [];
-  const offMask = new Uint8Array(1440);
+  const humanDate = formatHumanDate(dateStr);
+  const headerLine = `${icon} <b>${dayTitle}${humanDate}</b>`;
+  if (slotList.length === 0) {
+    return [headerLine, "<blockquote>✨ По графику весь день со светом</blockquote>"];
+  }
+
+  const totalOffMin = calculateMinutesOff(slotList);
+  const totalStr = formatDurationMinutes(totalOffMin);
+  const curMin = nowHour !== null && nowHour !== undefined ? nowHour * 60 + Number(nowMinute || 0) : null;
+
+  const cardLines = [`Отключения (всего <b>${totalStr}</b>):`];
   for (const s of slotList) {
-    const sm = slotHhmmToMin(s?.start);
-    const em = slotHhmmToMin(s?.end);
-    if (sm === null || em === null || em <= sm) continue;
-    offMask.fill(1, sm, em);
-  }
-
-  const cells = [];
-  for (let h = 0; h < 24; h++) {
-    let offMins = 0;
-    for (let m = h * 60; m < (h + 1) * 60; m++) {
-      offMins += offMask[m];
-    }
-    const isNow = nowHour !== null && nowHour !== undefined && h === nowHour;
-    if (offMins === 0) {
-      cells.push(isNow ? "🟢" : "🟩");
-    } else if (offMins >= 55) {
-      cells.push(isNow ? "🔴" : "🟥");
+    const st = s?.start || "";
+    const en = s?.end || "";
+    const sm = slotHhmmToMin(st);
+    const em = slotHhmmToMin(en);
+    const durStr = sm !== null && em !== null && em > sm ? formatDurationMinutes(Math.max(1, em - sm)) : "";
+    if (curMin !== null && em !== null && curMin >= em) {
+      const tail = durStr ? ` · <i>${durStr} (прошло)</i>` : " · <i>прошло</i>";
+      cardLines.push(`• ✓ ${st}–${en}${tail}`);
+    } else if (curMin !== null && sm !== null && em !== null && sm <= curMin && curMin < em) {
+      const tail = durStr ? ` · <i>${durStr} (сейчас)</i>` : " · <i>сейчас</i>";
+      cardLines.push(`• 🔴 <b>${st}–${en}</b>${tail}`);
     } else {
-      cells.push(isNow ? "🟠" : "🟧");
+      const tail = durStr ? ` · <i>на ${durStr}</i>` : "";
+      cardLines.push(`• <b>${st}–${en}</b>${tail}`);
     }
   }
 
-  const dateSuffix = formatShortDateSuffix(dateStr);
-  const hrsOff = calculateHoursOff(slotList);
-  const hrsOn = Math.max(0, Math.round((24 - hrsOff) * 10) / 10);
-
-  const cardLines = [
-    slotList.length > 0
-      ? `🟢 Свет <b>${hrsOn.toFixed(1)} ч</b> · 🔴 Нет <b>${hrsOff.toFixed(1)} ч</b>`
-      : "🟢 Весь день со светом (<b>24.0 ч</b>)",
-    `<code>00–06</code> ${cells.slice(0, 6).join("")}`,
-    `<code>06–12</code> ${cells.slice(6, 12).join("")}`,
-    `<code>12–18</code> ${cells.slice(12, 18).join("")}`,
-    `<code>18–24</code> ${cells.slice(18, 24).join("")}`,
-  ];
-  for (let i = 0; i < slotList.length; i += 2) {
-    const pair = slotList
-      .slice(i, i + 2)
-      .map((s) => `${s.start}–${s.end}`)
-      .join(" · ");
-    cardLines.push(`🔌 <b>${pair}</b>`);
-  }
-
-  return [
-    `${icon} <b>${dayTitle}${dateSuffix}</b>`,
-    `<blockquote>${cardLines.join("\n")}</blockquote>`,
-  ];
+  return [headerLine, `<blockquote>${cardLines.join("\n")}</blockquote>`];
 }
 
-export function formatDtekBlock(dtek, includeSchedule = true, nowDate = new Date()) {
+export function formatDtekBlock(dtek, includeSchedule = true, nowDate = new Date(), compactOnHeader = false) {
   if (!dtek) return ["⚡ <b>ДТЭК:</b> нет данных"];
-  const { hourNum } = getKyivParts(nowDate);
+  const kp = getKyivParts(nowDate);
+  const hourNum = kp.hourNum;
+  const minNum = Number(kp.minute);
   const status = dtek.status || "dtek_unavailable";
   const queueRu = translateDtekText(dtek.queue);
   const queueSuffix = queueRu ? ` (${queueRu})` : "";
@@ -417,7 +440,7 @@ export function formatDtekBlock(dtek, includeSchedule = true, nowDate = new Date
       const todaySlots = dtek.schedule_today || [];
       lines.push(
         "",
-        ...formatDayVisualSchedule("📅", "Сегодня (кэш)", dtek.date_today, todaySlots, hourNum)
+        ...formatDayVisualSchedule("📅", "Сегодня (кэш)", dtek.date_today, todaySlots, hourNum, minNum)
       );
     }
     return lines;
@@ -428,7 +451,8 @@ export function formatDtekBlock(dtek, includeSchedule = true, nowDate = new Date
     : isCached
       ? " <i>(кэш)</i>"
       : "";
-  const lines = [`⚡ <b>ДТЭК:</b> ${statusToRu(status)}${queueSuffix}${srcNote}`];
+  const statusLabel = status === "on" && compactOnHeader ? "по графику" : statusToRu(status);
+  const lines = [`⚡ <b>ДТЭК:</b> ${statusLabel}${queueSuffix}${srcNote}`];
   const reason = translateDtekText(dtek.reason_ua);
   if (reason && reason.toLowerCase() !== statusToRu(status).toLowerCase()) {
     lines.push(`📝 <b>Детали:</b> ${reason}`);
@@ -448,13 +472,13 @@ export function formatDtekBlock(dtek, includeSchedule = true, nowDate = new Date
     const todaySlots = dtek.schedule_today || [];
     lines.push(
       "",
-      ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, hourNum)
+      ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, hourNum, minNum)
     );
     const tomorrowSlots = dtek.schedule_tomorrow;
     if (Array.isArray(tomorrowSlots) && tomorrowSlots.length > 0) {
       lines.push(
         "",
-        ...formatDayVisualSchedule("🗓", "Завтра", dtek.date_tomorrow, tomorrowSlots, null)
+        ...formatDayVisualSchedule("🗓", "Завтра", dtek.date_tomorrow, tomorrowSlots, null, 0)
       );
     }
   }
@@ -652,14 +676,14 @@ function formatControlStatusLines(state, nowDate = new Date()) {
   }
   if (state.economy_mode) {
     const inNight = hourNum >= 23 || hourNum < 6;
-    const phase = inNight ? "ночной заряд" : "пауза днём";
-    lines.push(`💸 <b>Экономия 23–06:</b> ${phase}`);
+    const phase = inNight ? "ночная зарядка" : "днём зарядка на паузе";
+    lines.push(`💸 <b>Режим экономии:</b> ${phase}`);
   }
   const nightStations = [];
   if (state.oukitel?.night_ac_off) nightStations.push("Oukitel");
   if (state.ecoflow?.auto_ctrl?.night_ac_off) nightStations.push("EcoFlow");
   if (nightStations.length > 0) {
-    lines.push(`🌙 <b>Ночь 220В:</b> ${nightStations.join(", ")}`);
+    lines.push(`🌙 <b>Ночное откл. розеток:</b> ${nightStations.join(", ")}`);
   }
   for (const [label, rawExp] of [
     ["Oukitel", state.oukitel?.ac_timer_off_at],
@@ -668,7 +692,7 @@ function formatControlStatusLines(state, nowDate = new Date()) {
     if (rawExp !== null && rawExp !== undefined) {
       const exp = Number(rawExp);
       if (Number.isFinite(exp) && exp > nowSec) {
-        lines.push(`⏱ <b>Таймер ${label}:</b> выкл в ${formatKyivHHMM(exp)}`);
+        lines.push(`⏱ <b>Таймер розеток ${label}:</b> выкл в ${formatKyivHHMM(exp)}`);
       }
     }
   }
@@ -697,13 +721,17 @@ function formatControlStatusLines(state, nowDate = new Date()) {
     }
     const yCnt = Number(stats.yesterday_count || 0);
     const yMin = Number(stats.yesterday_minutes || 0);
+    const statLines = [];
     if (tCnt > 0 || tMin > 0) {
-      lines.push(`📊 Сегодня: <b>${tCnt} откл.</b> (${shortDur(tMin)})`);
+      statLines.push(`• Сегодня — <b>${tCnt} ${pluralRaz(tCnt)}</b> (${formatDurationMinutes(tMin)})`);
     } else if (stats.date && (yCnt > 0 || yMin > 0)) {
-      lines.push("📊 Сегодня: <b>без отключений</b>");
+      statLines.push("• Сегодня — без отключений");
     }
     if (yCnt > 0 || yMin > 0) {
-      lines.push(`📊 Вчера: <b>${yCnt} откл.</b> (${shortDur(yMin)})`);
+      statLines.push(`• Вчера — <b>${yCnt} ${pluralRaz(yCnt)}</b> (${formatDurationMinutes(yMin)})`);
+    }
+    if (statLines.length > 0) {
+      lines.push("📊 <b>Фактически отключали:</b>", ...statLines);
     }
   }
   return lines;
@@ -743,10 +771,10 @@ export function buildPinnedDashboard(cfg, dtek, eco, state = null, nowDate = new
   const lines = [header];
   const countdown = formatDtekCountdown(dtek, nowDate);
   if (countdown) lines.push(countdown);
-  lines.push("", ...formatDtekBlock(dtek, true, nowDate));
+  lines.push("", ...formatDtekBlock(dtek, true, nowDate, true));
 
   if (dtek && (!dtek.schedule_tomorrow || dtek.schedule_tomorrow.length === 0) && dtekStatus !== "dtek_unavailable") {
-    lines.push("🗓 <b>Завтра:</b> ещё не опубликован");
+    lines.push("", "🗓 <b>Завтра:</b> график ещё не опубликовали");
   }
 
   const stationLines = [];
@@ -767,7 +795,8 @@ export function buildPinnedDashboard(cfg, dtek, eco, state = null, nowDate = new
     lines.push("", ...ctrlLines);
   }
 
-  lines.push("", `🕒 <i>Обновлено: ${formatKyivStamp(nowDate)}</i>`);
+  const kpStamp = getKyivParts(nowDate);
+  lines.push("", `🕒 <i>Обновлено: ${kpStamp.day}.${kpStamp.month} в ${kpStamp.hour}:${kpStamp.minute}</i>`);
   return lines.join("\n");
 }
 
@@ -882,7 +911,7 @@ export function buildDiagMessage(cfg, state, timings, ecoData, oukData, nowDate 
 
 export function buildScheduleMessage(dtek, nowDate = new Date()) {
   if (!dtek) return "⚡ <b>ДТЭК:</b> график ещё не загружен в кэш.";
-  const { hourNum } = getKyivParts(nowDate);
+  const kp = getKyivParts(nowDate);
   const queueRu = translateDtekText(dtek.queue);
   const queueStr = queueRu ? ` (${queueRu})` : "";
   const todaySlots = dtek.schedule_today || [];
@@ -890,15 +919,15 @@ export function buildScheduleMessage(dtek, nowDate = new Date()) {
   const lines = [
     `📅 <b>График ДТЭК${queueStr}</b>`,
     "",
-    ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, hourNum),
+    ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, kp.hourNum, Number(kp.minute)),
   ];
   if (tmrwSlots.length > 0) {
     lines.push(
       "",
-      ...formatDayVisualSchedule("🗓", "Завтра", dtek.date_tomorrow, tmrwSlots, null)
+      ...formatDayVisualSchedule("🗓", "Завтра", dtek.date_tomorrow, tmrwSlots, null, 0)
     );
   } else {
-    lines.push("", "🗓 <b>Завтра:</b> ещё не опубликован");
+    lines.push("", "🗓 <b>Завтра:</b> график ещё не опубликовали");
   }
   return lines.join("\n");
 }

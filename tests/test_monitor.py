@@ -145,7 +145,7 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual((key, soc, dyn), ("off", 74, True))
 
         dash = build_pinned_dashboard("DTEK_ONLY", dtek, None, datetime(2026, 12, 2, 12, 0, tzinfo=KYIV_TZ))
-        self.assertIn("3.0 ч", dash)
+        self.assertIn("3 ч", dash)
 
         migrated = _merge_defaults({"warned_slot_ids": ["x"], "ecoflow": {"last_soc": 80}})
         self.assertIn("pinned_message_id", migrated)
@@ -1238,21 +1238,31 @@ class TestMonitor(unittest.TestCase):
         kb_alert = build_alert_miniapp_keyboard(cfg_app)
         self.assertEqual(kb_alert["inline_keyboard"][0][0]["url"], "https://t.me/odesa_light_monitor_bot?startapp=panel")
 
-        # Visual 24-hour emoji schedule: 4x6-hour zero-wrap blockquote cards
+        # Human-first schedule cards: natural Russian dates, durations, passed/active status, no emoji grids or plug icons
         vis_today = format_day_visual_schedule(
             "📅",
             "Сегодня",
             "2026-12-09",
             [{"start": "14:00", "end": "18:00"}],
             now_hour=21,
+            now_minute=30,
         )
-        self.assertEqual(vis_today[0], "📅 <b>Сегодня · 09.12</b>")
-        self.assertIn("<blockquote>", vis_today[1])
-        self.assertIn("🟢 Свет <b>20.0 ч</b> · 🔴 Нет <b>4.0 ч</b>", vis_today[1])
-        self.assertIn("<code>00–06</code> 🟩🟩🟩🟩🟩🟩", vis_today[1])
-        self.assertIn("<code>12–18</code> 🟩🟩🟥🟥🟥🟥", vis_today[1])
-        self.assertIn("<code>18–24</code> 🟩🟩🟩🟢🟩🟩", vis_today[1])
-        self.assertIn("🔌 <b>14:00–18:00</b>", vis_today[1])
+        self.assertEqual(vis_today[0], "📅 <b>Сегодня, 9 декабря</b>")
+        self.assertIn("Отключения (всего <b>4 ч</b>):", vis_today[1])
+        self.assertIn("14:00–18:00", vis_today[1])
+        self.assertIn("прошло", vis_today[1])
+        self.assertNotIn("🟩", vis_today[1])
+        self.assertNotIn("🔌", vis_today[1])
+
+        vis_now = format_day_visual_schedule(
+            "📅",
+            "Сегодня",
+            "2026-12-09",
+            [{"start": "14:00", "end": "18:00"}],
+            now_hour=15,
+            now_minute=15,
+        )
+        self.assertIn("сейчас", vis_now[1])
 
         vis_tmrw = format_day_visual_schedule(
             "🗓",
@@ -1261,17 +1271,14 @@ class TestMonitor(unittest.TestCase):
             [{"start": "11:00", "end": "18:00"}, {"start": "21:30", "end": "24:00"}],
             now_hour=None,
         )
-        self.assertEqual(vis_tmrw[0], "🗓 <b>Завтра · 10.12</b>")
-        self.assertIn("🟢 Свет <b>14.5 ч</b> · 🔴 Нет <b>9.5 ч</b>", vis_tmrw[1])
-        self.assertIn("<code>06–12</code> 🟩🟩🟩🟩🟩🟥", vis_tmrw[1])
-        self.assertIn("<code>12–18</code> 🟥🟥🟥🟥🟥🟥", vis_tmrw[1])
-        self.assertIn("<code>18–24</code> 🟩🟩🟩🟧🟥🟥", vis_tmrw[1])
-        self.assertIn("🔌 <b>11:00–18:00 · 21:30–24:00</b>", vis_tmrw[1])
+        self.assertEqual(vis_tmrw[0], "🗓 <b>Завтра, 10 декабря</b>")
+        self.assertIn("Отключения (всего <b>9 ч 30 мин</b>):", vis_tmrw[1])
+        self.assertIn("на 7 ч", vis_tmrw[1])
+        self.assertIn("на 2 ч 30 мин", vis_tmrw[1])
 
         vis_clear = format_day_visual_schedule("📅", "Сегодня", "2026-12-11", [], now_hour=10)
         self.assertEqual(len(vis_clear), 2)
-        self.assertIn("24.0 ч", vis_clear[1])
-        self.assertIn("<code>06–12</code> 🟩🟩🟩🟩🟢🟩", vis_clear[1])
+        self.assertIn("По графику весь день со светом", vis_clear[1])
 
         # 25-min old telemetry is NOT stale (<40 min) and does not wake under 30-min normal budget
         age25_ms = str(int((now_sec - 1500) * 1000))

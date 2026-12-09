@@ -581,7 +581,7 @@ test("Pinned dashboard displays pause and manual override banners", () => {
     date_tomorrow: "2026-12-03",
     schedule_tomorrow: [{ start: "09:00", end: "12:00" }],
   });
-  assert.match(sched, /3\.0 ч/);
+  assert.match(sched, /3 ч/);
   assert.match(sched, /09:00–12:00/);
 });
 
@@ -2191,31 +2191,30 @@ test("Mini App HTML, initData HMAC verification, group auth, state/action API, a
   assert.equal(dmRes.handled, "private_miniapp");
   assert.equal(dmMessages.at(-1).reply_markup.inline_keyboard[0][0].web_app.url, cfg.webappUrl);
 
-  // 8. Visual 24-hour emoji schedule parity with Python (4x6-hour zero-wrap blockquote cards)
-  const visToday = formatDayVisualSchedule("📅", "Сегодня", "2026-12-09", [{ start: "14:00", end: "18:00" }], 21);
-  assert.equal(visToday[0], "📅 <b>Сегодня · 09.12</b>");
-  assert.match(visToday[1], /<blockquote>/);
-  assert.match(visToday[1], /🟢 Свет <b>20\.0 ч<\/b> · 🔴 Нет <b>4\.0 ч<\/b>/);
-  assert.match(visToday[1], /<code>12–18<\/code> 🟩🟩🟥🟥🟥🟥/);
-  assert.match(visToday[1], /<code>18–24<\/code> 🟩🟩🟩🟢🟩🟩/);
+  // 8. Human-first text schedule cards parity with Python (no emoji grids or plug icons)
+  const visToday = formatDayVisualSchedule("📅", "Сегодня", "2026-12-09", [{ start: "14:00", end: "18:00" }], 21, 30);
+  assert.equal(visToday[0], "📅 <b>Сегодня, 9 декабря</b>");
+  assert.match(visToday[1], /Отключения \(всего <b>4 ч<\/b>\):/);
+  assert.match(visToday[1], /14:00–18:00/);
+  assert.match(visToday[1], /прошло/);
+  assert.doesNotMatch(visToday[1], /🟩|🔌/);
 
   const visTmrw = formatDayVisualSchedule(
     "🗓",
     "Завтра",
     "2026-12-10",
     [{ start: "11:00", end: "18:00" }, { start: "21:30", end: "24:00" }],
-    null
+    null,
+    0
   );
-  assert.equal(visTmrw[0], "🗓 <b>Завтра · 10.12</b>");
-  assert.match(visTmrw[1], /🟢 Свет <b>14\.5 ч<\/b> · 🔴 Нет <b>9\.5 ч<\/b>/);
-  assert.match(visTmrw[1], /<code>06–12<\/code> 🟩🟩🟩🟩🟩🟥/);
-  assert.match(visTmrw[1], /<code>18–24<\/code> 🟩🟩🟩🟧🟥🟥/);
-  assert.match(visTmrw[1], /🔌 <b>11:00–18:00 · 21:30–24:00<\/b>/);
+  assert.equal(visTmrw[0], "🗓 <b>Завтра, 10 декабря</b>");
+  assert.match(visTmrw[1], /Отключения \(всего <b>9 ч 30 мин<\/b>\):/);
+  assert.match(visTmrw[1], /на 7 ч/);
+  assert.match(visTmrw[1], /на 2 ч 30 мин/);
 
-  const visClear = formatDayVisualSchedule("📅", "Сегодня", "2026-12-11", [], 10);
+  const visClear = formatDayVisualSchedule("📅", "Сегодня", "2026-12-11", [], 10, 0);
   assert.equal(visClear.length, 2);
-  assert.match(visClear[1], /24\.0 ч/);
-  assert.match(visClear[1], /<code>06–12<\/code> 🟩🟩🟩🟩🟢🟩/);
+  assert.match(visClear[1], /По графику весь день со светом/);
 });
 
 
