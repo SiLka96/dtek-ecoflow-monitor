@@ -7,6 +7,7 @@ import {
   setEcoFlowMaxChgSoc,
 } from "./ecoflow.js";
 import { fetchOukitelStatus, setOukitelAcEnabled, setOukitelChargeLimit, setOukitelDcEnabled } from "./oukitel.js";
+import { isAllowedGroupMember } from "./webapp_auth.js";
 import {
   answerCallbackQuery,
   buildConfirmAcKeyboard,
@@ -116,7 +117,7 @@ function prepareChatTitleAction(cfg, state, ecoData, oukData, fetchFn) {
   };
 }
 
-async function syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn) {
+export async function syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn) {
   const html = buildPinnedDashboard(cfg, state?.dtek_cache || null, ecoData, state, new Date(), oukData);
   const replyMarkup = buildDashboardKeyboard(cfg, state);
 
@@ -185,7 +186,7 @@ async function pollActiveStations(cfg, state, fetchFn, { wakeOukitel = false } =
   return { ecoData, oukData };
 }
 
-function applyStationSnapshotToState(state, ecoData, oukData) {
+export function applyStationSnapshotToState(state, ecoData, oukData) {
   if (ecoData && state.ecoflow) {
     if (ecoData.grid_status === "on" || ecoData.grid_status === "off") {
       state.ecoflow.grid_status = ecoData.grid_status;
@@ -287,7 +288,7 @@ function dashboardMetaChanged(before, after) {
   );
 }
 
-async function persistDashboardAndStationDiff(cfg, before, after, ecoData, oukData, fetchFn) {
+export async function persistDashboardAndStationDiff(cfg, before, after, ecoData, oukData, fetchFn) {
   const metaDirty = dashboardMetaChanged(before, after);
   const hasEffectiveStationWrite = Boolean(
     ecoData?.api_ok || oukData?.api_ok || oukData?.token
@@ -488,7 +489,7 @@ function parseSlotKyivEpochMs(dateStr, hhmm) {
   return approxUtc - diffMin * 60 * 1000;
 }
 
-function evaluateEconomyUrgency(state, nowDate = new Date()) {
+export function evaluateEconomyUrgency(state, nowDate = new Date()) {
   const dtek = state?.dtek_cache || null;
   const nowMs = nowDate.getTime();
   const tgTs = state?.last_tg_emergency_ts;
@@ -1414,6 +1415,31 @@ export async function handleUpdate(cfg, update, fetchFn = fetch) {
     chatId === null ||
     Number(chatId) !== cfg.telegramChatIdNum
   ) {
+    const msg = update.message;
+    if (
+      msg &&
+      msg.chat?.type === "private" &&
+      msg.from?.id &&
+      typeof msg.text === "string" &&
+      /^\/(start|pult|app)(?:@[a-zA-Z0-9_]+)?(?:\s|$)/i.test(msg.text.trim())
+    ) {
+      const allowed = await isAllowedGroupMember(cfg, msg.from.id, fetchFn);
+      if (!allowed) {
+        return { ok: true, ignored: true, reason: "user_not_in_group" };
+      }
+      await sendMessage(
+        cfg,
+        msg.chat.id,
+        "⚡ <b>Пульт управления питанием</b>\nНажми кнопку ниже (или кнопку <b>«⚡ Пульт»</b> слева от строки ввода):",
+        {
+          replyMarkup: {
+            inline_keyboard: [[{ text: "🎛 Открыть пульт", web_app: { url: cfg.webappUrl } }]],
+          },
+        },
+        fetchFn
+      );
+      return { ok: true, handled: "private_miniapp" };
+    }
     return { ok: true, ignored: true, reason: "chat_not_whitelisted" };
   }
 

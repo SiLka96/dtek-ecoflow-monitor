@@ -9,7 +9,7 @@ export const BOT_COMMANDS = [
   { command: "diag", description: "Диагностика связи, кэша и температур" },
 ];
 
-function getKyivParts(date = new Date()) {
+export function getKyivParts(date = new Date()) {
   const fmt = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Europe/Kyiv",
     year: "numeric",
@@ -409,6 +409,17 @@ function acTimerLabel(title, offAt, nowSec) {
 }
 
 export function buildDashboardKeyboard(cfg, state = null, nowDate = new Date()) {
+  if (cfg.telegramMiniappUrl) {
+    return {
+      inline_keyboard: [
+        [{ text: "🎛 Открыть пульт", url: cfg.telegramMiniappUrl }],
+        [
+          { text: "🔄 Обновить", callback_data: "cb:refresh_stations" },
+          { text: "📅 График ДТЭК", callback_data: "cb:refresh_dtek" },
+        ],
+      ],
+    };
+  }
   const st = state && typeof state === "object" ? state : {};
   const nowSec = Math.floor(nowDate.getTime() / 1000);
   const rows = [

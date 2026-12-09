@@ -43,6 +43,9 @@ export function loadConfig(env = {}) {
   const oukitelRegion = cleanStr(env.OUKITEL_REGION);
   const oukitelAutoControl = parseBool(env.OUKITEL_AUTO_CONTROL, false);
   const autoChatTitle = parseBool(env.AUTO_CHAT_TITLE, true);
+  const telegramMiniappUrl = cleanStr(env.TELEGRAM_MINIAPP_URL);
+  const webappUrl =
+    cleanStr(env.WEBAPP_URL) || "https://dtek-ecoflow-worker.silka96-power.workers.dev/app";
 
   const ecoflowActive = Boolean(ecoflowAccessKey && ecoflowSecretKey && ecoflowSn);
   const oukitelActive = Boolean(oukitelEmail && oukitelPassword && oukitelRegion);
@@ -70,6 +73,8 @@ export function loadConfig(env = {}) {
     oukitelRegion,
     oukitelAutoControl,
     autoChatTitle,
+    telegramMiniappUrl,
+    webappUrl,
     ecoflowActive,
     oukitelActive,
     hasAutoControl,

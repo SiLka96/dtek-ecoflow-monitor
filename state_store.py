@@ -32,6 +32,7 @@ def default_state() -> dict[str, Any]:
         "last_dtek_tg_post_id": None,
         "auto_control_paused": False,
         "economy_mode": False,
+        "oukitel_wake_mode": "smart",
         "last_tg_emergency_ts": None,
         "manual_override": None,
         "last_manual_dtek_trigger": None,
@@ -131,6 +132,7 @@ def _merge_defaults(loaded: dict[str, Any]) -> dict[str, Any]:
 WORKER_OWNED_KEYS = (
     "auto_control_paused",
     "economy_mode",
+    "oukitel_wake_mode",
     "manual_override",
     "last_manual_dtek_trigger",
 )

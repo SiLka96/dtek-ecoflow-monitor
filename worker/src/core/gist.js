@@ -23,6 +23,7 @@ export function defaultState() {
     last_dtek_tg_post_id: null,
     auto_control_paused: false,
     economy_mode: false,
+    oukitel_wake_mode: "smart",
     last_tg_emergency_ts: null,
     manual_override: null,
     last_manual_dtek_trigger: null,

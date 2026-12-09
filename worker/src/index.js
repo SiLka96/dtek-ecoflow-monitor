@@ -1,5 +1,7 @@
 import { loadConfig } from "./core/config.js";
 import { handleUpdate } from "./core/router.js";
+import { handleWebAppApi } from "./core/webapp_api.js";
+import { renderMiniAppHtml } from "./core/webapp_ui.js";
 
 function timingSafeEqualStr(a, b) {
   const enc = new TextEncoder();
@@ -15,6 +17,26 @@ function timingSafeEqualStr(a, b) {
 
 export default {
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+
+    if (request.method === "GET" && (pathname === "/app" || pathname === "/app/")) {
+      return new Response(renderMiniAppHtml(loadConfig(env)), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    if (pathname.startsWith("/api/webapp/")) {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204 });
+      }
+      return await handleWebAppApi(request, loadConfig(env));
+    }
+
     if (request.method === "GET") {
       return new Response("OK", { status: 200 });
     }

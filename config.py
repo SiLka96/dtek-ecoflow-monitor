@@ -46,6 +46,7 @@ class Config:
     oukitel_region: str = ""
     oukitel_auto_control: bool = False
     auto_chat_title: bool = True
+    telegram_miniapp_url: str = ""
 
     @property
     def ecoflow_active(self) -> bool:
@@ -108,6 +109,7 @@ def load_config() -> Config:
         oukitel_region=os.getenv("OUKITEL_REGION", "").strip(),
         oukitel_auto_control=_env_bool("OUKITEL_AUTO_CONTROL", False),
         auto_chat_title=_env_bool("AUTO_CHAT_TITLE", True),
+        telegram_miniapp_url=os.getenv("TELEGRAM_MINIAPP_URL", "").strip(),
     )
 
 

@@ -33,6 +33,8 @@ import {
   runWithServiceCleanup,
 } from "../src/core/telegram.js";
 import { handleUpdate } from "../src/core/router.js";
+import { clearMemberAuthCache, verifyTelegramInitData } from "../src/core/webapp_auth.js";
+import { handleWebAppApi } from "../src/core/webapp_api.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CORE_DIR = path.resolve(__dirname, "../src/core");
@@ -1937,6 +1939,256 @@ test("OUKITEL stale cache forces unknown & early-restoration slot guard prevents
     parsedStale
   );
   assert.match(dashHtml, /🟢 <b>Свет есть<\/b>/);
+});
+
+async function makeSignedInitData(botToken, userObj, authDate) {
+  const params = new URLSearchParams();
+  params.set("auth_date", String(authDate));
+  params.set("query_id", "AAHdF6IQAAAAAN0XohDhrOrc");
+  params.set("user", JSON.stringify(userObj));
+  const pairs = [...params.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const dcs = pairs.map(([k, v]) => `${k}=${v}`).join("\n");
+  const enc = new TextEncoder();
+  const k1 = await crypto.subtle.importKey("raw", enc.encode("WebAppData"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const secret = new Uint8Array(await crypto.subtle.sign("HMAC", k1, enc.encode(botToken)));
+  const k2 = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", k2, enc.encode(dcs)));
+  const hex = [...sig].map((b) => b.toString(16).padStart(2, "0")).join("");
+  params.set("hash", hex);
+  return params.toString();
+}
+
+test("Mini App HTML, initData HMAC verification, group auth, state/action API, and compact keyboard", async () => {
+  clearMemberAuthCache();
+  const env = baseEnv({
+    TELEGRAM_MINIAPP_URL: "https://t.me/odesa_light_monitor_bot?startapp=panel",
+    WEBAPP_URL: "https://dtek-ecoflow-worker.silka96-power.workers.dev/app",
+    ECOFLOW_ACCESS_KEY: "ak",
+    ECOFLOW_SECRET_KEY: "sk",
+    ECOFLOW_SN: "SN_R2P",
+    ECOFLOW_AUTO_CONTROL: "true",
+    OUKITEL_EMAIL: "u@example.com",
+    OUKITEL_PASSWORD: "pw",
+    OUKITEL_REGION: "EU",
+    OUKITEL_AUTO_CONTROL: "true",
+  });
+  const cfg = loadConfig(env);
+
+  // 1. Compact dashboard keyboard when TELEGRAM_MINIAPP_URL is configured
+  const kbCompact = buildDashboardKeyboard(cfg, {});
+  assert.equal(kbCompact.inline_keyboard.length, 2);
+  assert.equal(kbCompact.inline_keyboard[0][0].url, "https://t.me/odesa_light_monitor_bot?startapp=panel");
+  assert.equal(kbCompact.inline_keyboard[1][0].callback_data, "cb:refresh_stations");
+  assert.equal(kbCompact.inline_keyboard[1][1].callback_data, "cb:refresh_dtek");
+
+  // 2. GET /app serves native HTML Mini App with 3 tabs
+  const appResp = await worker.fetch(new Request("https://example.com/app"), env, {});
+  assert.equal(appResp.status, 200);
+  const html = await appResp.text();
+  assert.match(html, /telegram-web-app\.js/);
+  assert.match(html, /Станции/);
+  assert.match(html, /График/);
+  assert.match(html, /Настройки/);
+
+  // 3. verifyTelegramInitData valid, tampered, expired
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validInit = await makeSignedInitData(cfg.telegramBotToken, { id: 777001, first_name: "Alex" }, nowSec);
+  const okV = await verifyTelegramInitData(validInit, cfg.telegramBotToken, nowSec);
+  assert.equal(okV.ok, true);
+  assert.equal(okV.user.id, 777001);
+
+  const badV = await verifyTelegramInitData(validInit.replace("Alex", "Mallory"), cfg.telegramBotToken, nowSec);
+  assert.equal(badV.ok, false);
+
+  const expiredInit = await makeSignedInitData(cfg.telegramBotToken, { id: 777001 }, nowSec - 90000);
+  const expV = await verifyTelegramInitData(expiredInit, cfg.telegramBotToken, nowSec);
+  assert.equal(expV.ok, false);
+
+  // 4. Unauthorized & non-member rejection on /api/webapp/state
+  const unauthResp = await handleWebAppApi(new Request("https://example.com/api/webapp/state"), cfg, makeMockFetch([]));
+  assert.equal(unauthResp.status, 401);
+
+  const outsiderInit = await makeSignedInitData(cfg.telegramBotToken, { id: 999888, first_name: "Stranger" }, nowSec);
+  const outsiderFetch = makeMockFetch([
+    { match: (u) => u.includes("/getChatMember"), response: { json: { ok: true, result: { status: "left" } } } },
+  ]);
+  const forbidResp = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/state", { headers: { "X-Telegram-Init-Data": outsiderInit } }),
+    cfg,
+    outsiderFetch
+  );
+  assert.equal(forbidResp.status, 403);
+
+  // 5. Authorized group member: default state GET does NOT wake OUKITEL; ?wake=1 DOES wake OUKITEL
+  let gistState = mergeDefaults({
+    oukitel: { token: "tok_ok", token_expires_at: nowSec + 3600 },
+    dtek_cache: { status: "on", date_today: "2026-12-09", schedule_today: [{ start: "14:00", end: "16:00" }] },
+  });
+  const staleMs = String((nowSec - 1800) * 1000);
+  const oukControlCalls = [];
+  const ecoPutCalls = [];
+  const dmMessages = [];
+
+  const mockApiFetch = makeMockFetch([
+    { match: (u) => u.includes("/getChatMember"), response: { json: { ok: true, result: { status: "member" } } } },
+    {
+      match: (u, m) => u.includes("/gists/") && m === "GET",
+      response: () => ({ json: { files: { "state.json": { content: JSON.stringify(gistState) } } } }),
+    },
+    {
+      match: (u, m) => u.includes("/gists/") && m === "PATCH",
+      response: (_u, _m, body) => {
+        gistState = JSON.parse(body.files["state.json"].content);
+        return { json: { ok: true } };
+      },
+    },
+    {
+      match: (u) => u.includes("/iot-open/sign/device/list"),
+      response: { json: { code: "0", data: [{ sn: "SN_R2P", online: 1 }] } },
+    },
+    {
+      match: (u, m) => u.includes("/iot-open/sign/device/quota/all") && m === "GET",
+      response: { json: { code: "0", data: { "pd.soc": 88, "inv.inputWatts": 120, "pd.wattsOutSum": 20, "mppt.cfgAcEnabled": 1, "mppt.cfgChgWatts": 500 } } },
+    },
+    {
+      match: (u, m) => u.includes("/iot-open/sign/device/quota") && m === "PUT",
+      response: (_u, _m, body) => {
+        ecoPutCalls.push(body);
+        return { json: { code: "0" } };
+      },
+    },
+    {
+      match: (u) => u.includes("userDeviceList"),
+      response: { json: { code: 200, data: { list: [{ productKey: "p11uve", deviceKey: "dk1", onlineStatus: 1 }] } } },
+    },
+    {
+      match: (u) => u.includes("getDeviceBusinessAttributes"),
+      response: {
+        json: {
+          code: 200,
+          data: {
+            deviceData: {},
+            customizeTslInfo: [
+              { resourceCode: "battery_percentage", dataType: "INT", resourceValce: "95", createTime: staleMs },
+              { resourceCode: "total_input_power", dataType: "INT", resourceValce: "40", createTime: staleMs },
+              { resourceCode: "total_output_power", dataType: "INT", resourceValce: "40", createTime: staleMs },
+              { resourceCode: "ac_charging_limit", dataType: "INT", resourceValce: "60", createTime: staleMs },
+              { resourceCode: "high_frequency_reporting", dataType: "ENUM", resourceValce: "0", createTime: staleMs },
+            ],
+          },
+        },
+      },
+    },
+    {
+      match: (u) => u.includes("batchControlDevice"),
+      response: (_u, _m, body) => {
+        oukControlCalls.push(JSON.parse(body.data));
+        return { json: { code: 200 } };
+      },
+    },
+    {
+      match: (u) => u.includes("/sendMessage"),
+      response: (_u, _m, body) => {
+        dmMessages.push(body);
+        return { json: { ok: true, result: { message_id: 901 } } };
+      },
+    },
+    { match: (u) => u.includes("/editMessageText"), response: { json: { ok: true, result: true } } },
+    { match: (u) => u.includes("/pinChatMessage"), response: { json: { ok: true, result: true } } },
+    { match: (u) => u.includes("/setChatTitle"), response: { json: { ok: true, result: true } } },
+    { match: (u) => u.includes("/deleteMessage"), response: { json: { ok: true, result: true } } },
+  ]);
+
+  const stateResp = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/state", { headers: { "X-Telegram-Init-Data": validInit } }),
+    cfg,
+    mockApiFetch
+  );
+  assert.equal(stateResp.status, 200);
+  const stateJson = await stateResp.json();
+  assert.equal(stateJson.ok, true);
+  assert.equal(stateJson.stations.ecoflow.soc, 88);
+  assert.equal(stateJson.stations.oukitel.soc, 95);
+  assert.equal(oukControlCalls.length, 0);
+
+  // Explicit ?wake=1 triggers high_frequency_reporting=1
+  const origSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn) => {
+    fn();
+    return 0;
+  };
+  try {
+    const wakeResp = await handleWebAppApi(
+      new Request("https://example.com/api/webapp/state?wake=1", { headers: { "X-Telegram-Init-Data": validInit } }),
+      cfg,
+      mockApiFetch
+    );
+    assert.equal(wakeResp.status, 200);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+  assert.equal(oukControlCalls.length, 1);
+  assert.deepEqual(oukControlCalls[0], [{ high_frequency_reporting: 1 }]);
+
+  // 6. Actions: EcoFlow DC port MUST be rejected (400), slider set_charge & set_oukitel_wake_mode work
+  const blockDc = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/action", {
+      method: "POST",
+      headers: { "X-Telegram-Init-Data": validInit, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "set_port", station: "ecoflow", port: "dc", enabled: false }),
+    }),
+    cfg,
+    mockApiFetch
+  );
+  assert.equal(blockDc.status, 400);
+
+  const efChg = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/action", {
+      method: "POST",
+      headers: { "X-Telegram-Init-Data": validInit, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "set_charge", station: "ecoflow", value: 650 }),
+    }),
+    cfg,
+    mockApiFetch
+  );
+  assert.equal(efChg.status, 200);
+  assert.equal(ecoPutCalls.at(-1).params.chgWatts, 650);
+
+  const oukChg = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/action", {
+      method: "POST",
+      headers: { "X-Telegram-Init-Data": validInit, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "set_charge", station: "oukitel", value: 45 }),
+    }),
+    cfg,
+    mockApiFetch
+  );
+  assert.equal(oukChg.status, 200);
+  assert.deepEqual(oukControlCalls.at(-1), [{ ac_charging_limit: 45 }]);
+
+  const wakeModeResp = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/action", {
+      method: "POST",
+      headers: { "X-Telegram-Init-Data": validInit, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "set_oukitel_wake_mode", mode: "manual" }),
+    }),
+    cfg,
+    mockApiFetch
+  );
+  assert.equal(wakeModeResp.status, 200);
+  assert.equal(gistState.oukitel_wake_mode, "manual");
+
+  // 7. Private DM /start replies with web_app button for group members
+  const dmRes = await handleUpdate(
+    cfg,
+    {
+      update_id: 500,
+      message: { chat: { id: 777001, type: "private" }, from: { id: 777001 }, text: "/start" },
+    },
+    mockApiFetch
+  );
+  assert.equal(dmRes.handled, "private_miniapp");
+  assert.equal(dmMessages.at(-1).reply_markup.inline_keyboard[0][0].web_app.url, cfg.webappUrl);
 });
 
 

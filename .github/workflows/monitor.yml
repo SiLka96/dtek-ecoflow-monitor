@@ -62,6 +62,7 @@ jobs:
           OUKITEL_REGION: ${{ secrets.OUKITEL_REGION }}
           OUKITEL_AUTO_CONTROL: ${{ secrets.OUKITEL_AUTO_CONTROL }}
           AUTO_CHAT_TITLE: ${{ secrets.AUTO_CHAT_TITLE }}
+          TELEGRAM_MINIAPP_URL: "https://t.me/odesa_light_monitor_bot?startapp=panel"
         run: |
           ARGS=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_report }}" = "true" ]; then

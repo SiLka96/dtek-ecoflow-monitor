@@ -176,6 +176,7 @@ OUKITEL_STALE_SEC = 2400
 OUKITEL_WAKE_IMMEDIATE_SEC = 90
 OUKITEL_WAKE_OUTAGE_SEC = 1200
 OUKITEL_WAKE_NORMAL_SEC = 1800
+OUKITEL_WAKE_RARE_SEC = 3600
 
 
 def resolve_oukitel_wake_max_age_sec(
@@ -184,24 +185,31 @@ def resolve_oukitel_wake_max_age_sec(
     force_immediate: bool = False,
     grid_transition: bool = False,
     grid_is_off: bool = False,
+    wake_mode: str = "smart",
 ) -> int | None:
     """
     Decide how old OUKITEL cloud telemetry may be before sending high_frequency_reporting=1.
     Every batchControlDevice write wakes the OUKITEL P1000 Plus MCU and lights up its LCD
-    for ~3-5 minutes, so automated cron runs must throttle wakes:
+    for ~3-5 minutes, so automated cron runs respect wake_mode ("manual" | "smart" | "rare"):
       - Manual --force-report / --force-dtek: wake if >90s
+      - wake_mode == "manual": never wake automatically (LCD stays dark until manual refresh)
       - Night quiet hours (00:00-08:59 Kyiv): never wake automatically (keep LCD dark)
       - Daytime grid transition (EcoFlow just switched ON<->OFF): wake immediately if >90s
-      - Daytime active outage (light OFF): wake at most once every 20 min (1200s)
-      - Daytime normal (light ON): wake at most once every 30 min (1800s)
+      - wake_mode == "rare": wake at most once every 60 min (3600s) during daytime
+      - wake_mode == "smart": 20 min (1200s) during outage, 30 min (1800s) normal
     """
     if force_immediate:
         return OUKITEL_WAKE_IMMEDIATE_SEC
+    mode = str(wake_mode or "smart").strip().lower()
+    if mode == "manual":
+        return None
     hour = getattr(now_kyiv, "hour", 12)
     if 0 <= hour < 9:
         return None
     if grid_transition:
         return OUKITEL_WAKE_IMMEDIATE_SEC
+    if mode == "rare":
+        return OUKITEL_WAKE_RARE_SEC
     if grid_is_off:
         return OUKITEL_WAKE_OUTAGE_SEC
     return OUKITEL_WAKE_NORMAL_SEC

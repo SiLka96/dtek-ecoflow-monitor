@@ -14,6 +14,7 @@ from ecoflow_client import EcoFlowClient
 from ecoflow_controller import apply_ecoflow_actions
 from oukitel_client import OukitelClient, apply_oukitel_actions, resolve_oukitel_wake_max_age_sec
 from notifier import (
+    build_alert_miniapp_keyboard,
     build_dashboard_keyboard,
     build_dtek_change_message,
     build_force_report_message,
@@ -365,6 +366,7 @@ def main() -> int:
                 (eco_data and eco_data.get("grid_status") == "off")
                 or state.get("effective_grid_status") == "off"
             ),
+            wake_mode=str(state.get("oukitel_wake_mode") or "smart"),
         )
         ouk_data = OukitelClient(cfg, state=state).fetch_status(
             force_wake=(ouk_wake_max_age is not None),
@@ -709,6 +711,7 @@ def main() -> int:
             msg_id = _notify(
                 build_grid_off_message(dtek_cache, eco_data, ouk=ouk_data),
                 reply_to=state.get("active_outage_message_id"),
+                reply_markup=build_alert_miniapp_keyboard(cfg),
             )
             if state.get("active_outage_message_id") is None and msg_id is not None:
                 state["active_outage_message_id"] = msg_id
@@ -736,6 +739,7 @@ def main() -> int:
             _notify(
                 build_grid_on_message(dur_min, dtek_cache, eco_data, ouk=ouk_data),
                 reply_to=state.get("active_outage_message_id"),
+                reply_markup=build_alert_miniapp_keyboard(cfg),
             )
         state["active_outage_message_id"] = None
     elif curr_effective_grid == "on":

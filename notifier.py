@@ -398,11 +398,33 @@ def _ac_timer_label(title: str, off_at: Any, now_ts: float) -> str:
     return f"⏱ Таймер 120 минут для розеток {title}"
 
 
+def build_alert_miniapp_keyboard(cfg: Config) -> dict[str, Any] | None:
+    miniapp_url = getattr(cfg, "telegram_miniapp_url", "") or ""
+    if not miniapp_url:
+        return None
+    return {
+        "inline_keyboard": [
+            [{"text": "🎛 Пульт", "url": miniapp_url}],
+        ]
+    }
+
+
 def build_dashboard_keyboard(
     cfg: Config,
     state: dict[str, Any] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
+    miniapp_url = getattr(cfg, "telegram_miniapp_url", "") or ""
+    if miniapp_url:
+        return {
+            "inline_keyboard": [
+                [{"text": "🎛 Открыть пульт", "url": miniapp_url}],
+                [
+                    {"text": "🔄 Обновить", "callback_data": "cb:refresh_stations"},
+                    {"text": "📅 График ДТЭК", "callback_data": "cb:refresh_dtek"},
+                ],
+            ]
+        }
     st = state if isinstance(state, dict) else {}
     cur_ts = float(now_ts) if now_ts is not None else time.time()
     rows: list[list[dict[str, str]]] = [

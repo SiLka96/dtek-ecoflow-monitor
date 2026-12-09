@@ -14,6 +14,7 @@ from ecoflow_client import _hmac_sha256, _pick_numeric, flatten_params, parse_ec
 from ecoflow_controller import apply_ecoflow_actions, is_manual_override_active, plan_ecoflow_actions
 from main import _is_slot_boundary_due, _rollover_daily_stats, main as run_main, should_notify_dtek_change
 from notifier import (
+    build_alert_miniapp_keyboard,
     build_dashboard_keyboard,
     build_overheat_message,
     build_pinned_dashboard,
@@ -1204,6 +1205,37 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ)), 1800)
         self.assertEqual(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ), grid_is_off=True), 1200)
         self.assertEqual(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ), grid_transition=True), 90)
+        self.assertIsNone(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ), wake_mode="manual"))
+        self.assertEqual(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ), force_immediate=True, wake_mode="manual"), 90)
+        self.assertEqual(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ), wake_mode="rare"), 3600)
+        self.assertIsNone(resolve_oukitel_wake_max_age_sec(datetime(2026, 12, 9, 3, 15, tzinfo=KYIV_TZ), wake_mode="rare"))
+
+        # merge_worker_flags preserves oukitel_wake_mode from Worker
+        merged_wake = merge_worker_flags(_merge_defaults({}), {"oukitel_wake_mode": "manual"})
+        self.assertEqual(merged_wake["oukitel_wake_mode"], "manual")
+
+        # Compact Mini App dashboard keyboard + alert keyboard when TELEGRAM_MINIAPP_URL is set
+        cfg_app = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="ak",
+            ecoflow_secret_key="sk",
+            ecoflow_sn="sn",
+            ecoflow_auto_control=True,
+            telegram_miniapp_url="https://t.me/odesa_light_monitor_bot?startapp=panel",
+        )
+        kb_app = build_dashboard_keyboard(cfg_app, {})
+        self.assertEqual(len(kb_app["inline_keyboard"]), 2)
+        self.assertEqual(kb_app["inline_keyboard"][0][0]["url"], "https://t.me/odesa_light_monitor_bot?startapp=panel")
+        self.assertEqual(kb_app["inline_keyboard"][1][0]["callback_data"], "cb:refresh_stations")
+        self.assertEqual(kb_app["inline_keyboard"][1][1]["callback_data"], "cb:refresh_dtek")
+        kb_alert = build_alert_miniapp_keyboard(cfg_app)
+        self.assertEqual(kb_alert["inline_keyboard"][0][0]["url"], "https://t.me/odesa_light_monitor_bot?startapp=panel")
 
         # 25-min old telemetry is NOT stale (<40 min) and does not wake under 30-min normal budget
         age25_ms = str(int((now_sec - 1500) * 1000))
