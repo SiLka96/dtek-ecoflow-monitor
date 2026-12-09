@@ -2191,11 +2191,13 @@ test("Mini App HTML, initData HMAC verification, group auth, state/action API, a
   assert.equal(dmRes.handled, "private_miniapp");
   assert.equal(dmMessages.at(-1).reply_markup.inline_keyboard[0][0].web_app.url, cfg.webappUrl);
 
-  // 8. Visual 24-hour emoji schedule parity with Python
+  // 8. Visual 24-hour emoji schedule parity with Python (4x6-hour zero-wrap blockquote cards)
   const visToday = formatDayVisualSchedule("📅", "Сегодня", "2026-12-09", [{ start: "14:00", end: "18:00" }], 21);
-  assert.match(visToday[0], /без света <b>4\.0 ч<\/b> · со светом <b>20\.0 ч<\/b>/);
-  assert.equal(visToday[1], "<code>00–12</code> 🟩🟩🟩🟩🟩🟩 🟩🟩🟩🟩🟩🟩");
-  assert.equal(visToday[2], "<code>12–24</code> 🟩🟩🟥🟥🟥🟥 🟩🟩🟩🟢🟩🟩");
+  assert.equal(visToday[0], "📅 <b>Сегодня · 09.12</b>");
+  assert.match(visToday[1], /<blockquote>/);
+  assert.match(visToday[1], /🟢 Свет <b>20\.0 ч<\/b> · 🔴 Нет <b>4\.0 ч<\/b>/);
+  assert.match(visToday[1], /<code>12–18<\/code> 🟩🟩🟥🟥🟥🟥/);
+  assert.match(visToday[1], /<code>18–24<\/code> 🟩🟩🟩🟢🟩🟩/);
 
   const visTmrw = formatDayVisualSchedule(
     "🗓",
@@ -2204,14 +2206,16 @@ test("Mini App HTML, initData HMAC verification, group auth, state/action API, a
     [{ start: "11:00", end: "18:00" }, { start: "21:30", end: "24:00" }],
     null
   );
-  assert.match(visTmrw[0], /без света <b>9\.5 ч<\/b> · со светом <b>14\.5 ч<\/b>/);
-  assert.equal(visTmrw[1], "<code>00–12</code> 🟩🟩🟩🟩🟩🟩 🟩🟩🟩🟩🟩🟥");
-  assert.equal(visTmrw[2], "<code>12–24</code> 🟥🟥🟥🟥🟥🟥 🟩🟩🟩🟧🟥🟥");
+  assert.equal(visTmrw[0], "🗓 <b>Завтра · 10.12</b>");
+  assert.match(visTmrw[1], /🟢 Свет <b>14\.5 ч<\/b> · 🔴 Нет <b>9\.5 ч<\/b>/);
+  assert.match(visTmrw[1], /<code>06–12<\/code> 🟩🟩🟩🟩🟩🟥/);
+  assert.match(visTmrw[1], /<code>18–24<\/code> 🟩🟩🟩🟧🟥🟥/);
+  assert.match(visTmrw[1], /🔌 <b>11:00–18:00 · 21:30–24:00<\/b>/);
 
   const visClear = formatDayVisualSchedule("📅", "Сегодня", "2026-12-11", [], 10);
-  assert.equal(visClear.length, 3);
-  assert.match(visClear[0], /24\.0 ч/);
-  assert.match(visClear[1], /🟢/);
+  assert.equal(visClear.length, 2);
+  assert.match(visClear[1], /24\.0 ч/);
+  assert.match(visClear[1], /<code>06–12<\/code> 🟩🟩🟩🟩🟢🟩/);
 });
 
 
