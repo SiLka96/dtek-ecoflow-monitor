@@ -216,6 +216,8 @@ function emptyOfflineOuk(apiOk, reusedToken = false, error = null) {
     remain_minutes: null,
     ac_chg_limit: null,
     temp_c: null,
+    bms_version: null,
+    ac_version: null,
     telemetry_age_sec: null,
     is_stale: false,
     api_ok: apiOk,
@@ -360,6 +362,8 @@ export function parseOukitelTelemetry(
     gridStatus = "off";
   }
 
+  const bmsVerF = toFloat(metrics.BMS_Version);
+  const acVerF = toFloat(metrics.AC_Version);
   const remainMinutes = gridStatus === "on" ? remChg : gridStatus === "off" ? remDsg : null;
 
   return {
@@ -374,6 +378,8 @@ export function parseOukitelTelemetry(
     remain_minutes: remainMinutes,
     ac_chg_limit: chgLimF !== null ? Math.round(chgLimF) : null,
     temp_c: tempF !== null ? Math.round(tempF) : null,
+    bms_version: bmsVerF !== null ? Math.round(bmsVerF) : null,
+    ac_version: acVerF !== null ? Math.round(acVerF) : null,
     telemetry_age_sec: telemetryAgeSec,
     is_stale: isStale,
     api_ok: true,

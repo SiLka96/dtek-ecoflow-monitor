@@ -29,6 +29,8 @@ from notifier import (
     build_pinned_dashboard,
     build_pre_outage_keyboard,
     build_pre_outage_warning,
+    build_router_reserve_message,
+    build_stations_recharged_message,
     build_tg_channel_alert_message,
     build_tomorrow_schedule_message,
     build_voltage_alert_message,
@@ -147,6 +149,18 @@ def _rollover_daily_stats(state: dict[str, Any], today_str: str) -> dict[str, An
     )
     prev_date = stats.get("date")
     if prev_date and prev_date != today_str:
+        hist = [
+            x
+            for x in (state.get("daily_history") or [])
+            if isinstance(x, dict) and x.get("date") != prev_date
+        ]
+        hist.append({
+            "date": prev_date,
+            "count": int(stats.get("outages_count") or 0),
+            "minutes": int(stats.get("outage_minutes") or 0),
+        })
+        hist.sort(key=lambda x: str(x.get("date") or ""))
+        state["daily_history"] = hist[-7:]
         stats["yesterday_date"] = prev_date
         stats["yesterday_count"] = int(stats.get("outages_count") or 0)
         stats["yesterday_minutes"] = int(stats.get("outage_minutes") or 0)
@@ -156,6 +170,59 @@ def _rollover_daily_stats(state: dict[str, Any], today_str: str) -> dict[str, An
     elif not prev_date:
         stats["date"] = today_str
     return stats
+
+
+def record_outage_history_entry(
+    state: dict[str, Any],
+    dtek_cache: dict[str, Any] | None,
+    start_ts: float | None,
+    end_ts: float,
+    dur_min: int,
+    now_kyiv: datetime,
+) -> dict[str, Any]:
+    s_ts = float(start_ts) if start_ts else (float(end_ts) - max(1, int(dur_min)) * 60.0)
+    start_dt = datetime.fromtimestamp(s_ts, KYIV_TZ)
+    end_dt = datetime.fromtimestamp(float(end_ts), KYIV_TZ)
+
+    slots = _collect_slots_with_dt(dtek_cache, now_kyiv)
+    best_slot = None
+    best_abs_diff = 10**9
+    for item in slots:
+        sdt = item.get("start_dt")
+        edt = item.get("end_dt")
+        if not sdt or not edt:
+            continue
+        overlapped = (start_dt <= edt + timedelta(minutes=60)) and (end_dt >= sdt - timedelta(minutes=60))
+        diff_min = abs((end_dt - edt).total_seconds() / 60.0)
+        if overlapped and diff_min <= 180 and diff_min < best_abs_diff:
+            best_abs_diff = diff_min
+            best_slot = item
+
+    planned_end: str | None = None
+    if best_slot is None:
+        verdict = "🚨 Вне графика"
+    else:
+        planned_end = best_slot.get("end")
+        signed_diff = int(round((end_dt - best_slot["end_dt"]).total_seconds() / 60.0))
+        if abs(signed_diff) <= 15:
+            verdict = "🎯 По графику"
+        elif signed_diff < -15:
+            verdict = f"🎉 На {abs(signed_diff)} мин раньше"
+        else:
+            verdict = f"⚠️ Задержка +{signed_diff} мин"
+
+    entry = {
+        "date": end_dt.strftime("%Y-%m-%d"),
+        "start_hhmm": start_dt.strftime("%H:%M"),
+        "end_hhmm": end_dt.strftime("%H:%M"),
+        "duration_min": max(1, int(dur_min)),
+        "planned_end": planned_end,
+        "verdict": verdict,
+    }
+    history = [x for x in (state.get("outage_history") or []) if isinstance(x, dict)]
+    history.insert(0, entry)
+    state["outage_history"] = history[:25]
+    return entry
 
 
 def _norm_slots(slots: list[dict[str, str]] | None) -> list[tuple[str, str]]:
@@ -727,6 +794,8 @@ def main() -> int:
             dur_min = eco_outage_duration_min or ouk_outage_duration_min
         if dur_min:
             stats["outage_minutes"] = int(stats.get("outage_minutes") or 0) + int(dur_min)
+            record_outage_history_entry(state, dtek_cache, eff_started, now_ts, int(dur_min), now_kyiv)
+        state["last_grid_restored_ts"] = now_ts
         state["effective_grid_status"] = "on"
         state["effective_outage_started_ts"] = None
         state["ecoflow"]["outage_started_ts"] = None
@@ -744,6 +813,26 @@ def main() -> int:
         state["active_outage_message_id"] = None
     elif curr_effective_grid == "on":
         state["active_outage_message_id"] = None
+
+    # Track deep discharge (<50%) for 100% recharged notification (zero spam on short outages)
+    for st_snap in (eco_data, ouk_data):
+        if st_snap and st_snap.get("api_ok") and st_snap.get("soc") is not None and int(st_snap["soc"]) < 50:
+            state["deep_discharge_below_50"] = True
+
+    if curr_effective_grid == "on" and state.get("deep_discharge_below_50"):
+        req_count = (1 if cfg.ecoflow_active else 0) + (1 if cfg.oukitel_active else 0)
+        online_snaps = [
+            s
+            for s in (eco_data, ouk_data)
+            if s and s.get("api_ok") and s.get("grid_status") != "offline" and s.get("soc") is not None
+        ]
+        if req_count > 0 and len(online_snaps) == req_count and all(int(s["soc"]) >= 99 for s in online_snaps):
+            if not args.force_report:
+                _notify(
+                    build_stations_recharged_message(eco_data, ouk_data),
+                    reply_markup=build_alert_miniapp_keyboard(cfg),
+                )
+            state["deep_discharge_below_50"] = False
 
     # Refresh worker-owned flags if DTEK Playwright took noticeable time
     if need_dtek:
@@ -764,6 +853,17 @@ def main() -> int:
             state=state,
             now_ts=now_ts,
         ))
+        eco_ctrl_st = state["ecoflow"]["auto_ctrl"]
+        if eco_ctrl_st.get("survival_ac_auto_off") and not eco_ctrl_st.get("survival_notified"):
+            if not args.force_report:
+                _notify(
+                    build_router_reserve_message(int(eco_data.get("soc") or 25)),
+                    reply_to=state.get("active_outage_message_id"),
+                    reply_markup=build_alert_miniapp_keyboard(cfg),
+                )
+            eco_ctrl_st["survival_notified"] = True
+        elif not eco_ctrl_st.get("survival_ac_auto_off"):
+            eco_ctrl_st["survival_notified"] = False
     if cfg.oukitel_active and ouk_data is not None:
         ctrl_notes.extend(apply_oukitel_actions(
             cfg,
@@ -784,9 +884,21 @@ def main() -> int:
             report_text += "\n" + "\n".join(ctrl_notes)
         _notify(report_text)
 
-    # 7. Always silently update Pinned Live Dashboard (with inline buttons) & Group Chat Title
+    # 7. Update Pinned Live Dashboard (rotating pin at ~09:00 Kyiv for Morning Briefing on outage days)
     voltage_anomaly = bool(state["ecoflow"].get("voltage_anomaly"))
     dashboard_html = build_pinned_dashboard(mode, dtek_cache, eco_data, now_kyiv, voltage_anomaly, state=state, ouk=ouk_data)
+    today_slots_now = (dtek_cache or {}).get("schedule_today") or []
+    should_morning_pin = bool(
+        not args.force_report
+        and not args.force_dtek
+        and state.get("morning_briefing_enabled", True)
+        and 9 <= now_kyiv.hour < 12
+        and state.get("last_morning_briefing_date") != today_kyiv_str
+        and len(today_slots_now) > 0
+    )
+    if should_morning_pin:
+        dashboard_html = "☀️ <b>Доброе утро! План по свету на сегодня</b>\n\n" + dashboard_html
+        state["last_morning_briefing_date"] = today_kyiv_str
     reply_markup = build_dashboard_keyboard(cfg, state)
     _pinned_id, dash_note, title_note = sync_dashboard_and_title(
         cfg,
@@ -798,6 +910,7 @@ def main() -> int:
         reply_markup=reply_markup,
         voltage_anomaly=voltage_anomaly,
         ouk=ouk_data,
+        force_repin_morning=should_morning_pin,
     )
 
     state["last_mode"] = mode

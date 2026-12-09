@@ -33,6 +33,14 @@ def default_state() -> dict[str, Any]:
         "auto_control_paused": False,
         "economy_mode": False,
         "oukitel_wake_mode": "smart",
+        "morning_briefing_enabled": True,
+        "last_morning_briefing_date": None,
+        "soft_start_enabled": True,
+        "last_grid_restored_ts": None,
+        "deep_discharge_below_50": False,
+        "custom_appliances": [],
+        "outage_history": [],
+        "daily_history": [],
         "last_tg_emergency_ts": None,
         "manual_override": None,
         "last_manual_dtek_trigger": None,
@@ -64,6 +72,8 @@ def default_state() -> dict[str, Any]:
                 "night_ac_auto_off": False,
                 "night_ac_applied_date": None,
                 "survival_ac_auto_off": False,
+                "router_reserve_25": True,
+                "survival_notified": False,
             },
         },
         "oukitel": {
@@ -133,6 +143,9 @@ WORKER_OWNED_KEYS = (
     "auto_control_paused",
     "economy_mode",
     "oukitel_wake_mode",
+    "morning_briefing_enabled",
+    "soft_start_enabled",
+    "custom_appliances",
     "manual_override",
     "last_manual_dtek_trigger",
 )
@@ -159,6 +172,8 @@ def merge_worker_flags(local_state: dict[str, Any], remote_state: dict[str, Any]
             if not local_eco_ctrl["night_ac_off"]:
                 local_eco_ctrl["night_ac_auto_off"] = False
                 local_eco_ctrl["night_ac_applied_date"] = None
+        if "router_reserve_25" in remote_eco_ctrl:
+            local_eco_ctrl["router_reserve_25"] = bool(remote_eco_ctrl["router_reserve_25"])
     remote_ouk = remote_state.get("oukitel")
     if isinstance(remote_ouk, dict):
         local_ouk = merged.setdefault("oukitel", {})

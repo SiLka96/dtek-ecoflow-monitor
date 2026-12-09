@@ -347,7 +347,8 @@ class TestMonitor(unittest.TestCase):
         self.assertIn("🟢 <b>Свет есть</b>", dash)
         self.assertIn("OUKITEL:", dash)
         self.assertIn("99%", dash)
-        self.assertIn("42 Вт", dash)
+        self.assertIn("от сети", dash)
+        self.assertNotIn("42 Вт", dash)
 
         title, key, soc, dyn = determine_chat_title("HYBRID", dtek, None, False, ouk=parsed_off)
         self.assertEqual(title, "🔴 Свет | 74%")
@@ -906,7 +907,7 @@ class TestMonitor(unittest.TestCase):
         )
         self.assertIn("ниже 80%", warn_txt)
         self.assertIn("выключены", warn_txt)
-        self.assertIn("33°C", warn_txt)
+        self.assertNotIn("33°C", warn_txt)
         pre_kb = build_pre_outage_keyboard(
             cfg_ouk,
             None,
@@ -1333,6 +1334,220 @@ class TestMonitor(unittest.TestCase):
             "schedule_today": [{"start": "19:30", "end": "20:00", "slot_id": "2026-12-06_19:30-20:00"}],
         }
         self.assertFalse(is_dtek_off_suppressed(st_override, dtek_next, datetime(2026, 12, 6, 19, 35, tzinfo=KYIV_TZ)))
+
+    def test_twelve_smart_features_and_clean_notifications(self) -> None:
+        from ecoflow_controller import _in_soft_start_window
+        from main import record_outage_history_entry
+        from notifier import (
+            build_router_reserve_message,
+            build_stations_recharged_message,
+            evaluate_station_runway,
+        )
+        from oukitel_client import apply_oukitel_actions
+
+        # 1. Smart Battery Runway vs DTEK Restoration (ok / tight / short)
+        dtek_off = {
+            "date_today": "2026-12-09",
+            "status": "stabilization",
+            "schedule_today": [{"start": "14:00", "end": "18:00"}],
+        }
+        now_kyiv = datetime(2026, 12, 9, 15, 0, tzinfo=KYIV_TZ)  # 180 min until 18:00
+        rw_ok = evaluate_station_runway(
+            {"grid_status": "off", "soc": 85, "remain_minutes": 300, "watts_out": 80},
+            768,
+            20,
+            dtek_off,
+            now_kyiv=now_kyiv,
+        )
+        self.assertEqual(rw_ok["status"], "ok")
+        self.assertIn("хватит", rw_ok["verdict"].lower())
+
+        rw_tight = evaluate_station_runway(
+            {"grid_status": "off", "soc": 55, "remain_minutes": 185, "watts_out": 150},
+            768,
+            20,
+            dtek_off,
+            now_kyiv=now_kyiv,
+        )
+        self.assertEqual(rw_tight["status"], "tight")
+        self.assertIn("впритык", rw_tight["verdict"].lower())
+
+        rw_short = evaluate_station_runway(
+            {"grid_status": "off", "soc": 40, "remain_minutes": 90, "watts_out": 200},
+            768,
+            20,
+            dtek_off,
+            now_kyiv=now_kyiv,
+        )
+        self.assertEqual(rw_short["status"], "short")
+        self.assertIn("сядет раньше", rw_short["verdict"].lower())
+
+        # 2. Router Reserve (<25%) AC auto-off + notification
+        cfg_eco = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="ak",
+            ecoflow_secret_key="sk",
+            ecoflow_sn="SN_R2P",
+            ecoflow_auto_control=True,
+        )
+        eco_low = {"grid_status": "off", "soc": 24, "ac_enabled": 1, "watts_out": 120, "watts_in": 0}
+        auto_st = {"router_reserve_25": True, "survival_ac_auto_off": False}
+        acts_rr = plan_ecoflow_actions(
+            cfg_eco,
+            eco_low,
+            [],
+            now_kyiv,
+            auto_st,
+            state={"dtek_cache": dtek_off},
+            now_ts=1_700_000_000.0,
+        )
+        self.assertTrue(any(a["kind"] == "ac_enabled" and a["state_val"] == 0 for a in acts_rr))
+        self.assertIn("24%", build_router_reserve_message(24))
+        self.assertIn("Wi-Fi роутер", build_router_reserve_message(24))
+
+        # 3. 10-min Soft Start after grid restoration (EcoFlow 250W cap & OUKITEL 25% cap)
+        now_ts = 1_700_000_500.0
+        st_soft = {
+            "soft_start_enabled": True,
+            "last_grid_restored_ts": now_ts - 180,  # 3 min ago (< 600s)
+            "dtek_cache": {"status": "on"},
+            "economy_mode_enabled": False,
+        }
+        self.assertTrue(_in_soft_start_window(st_soft, now_ts))
+        self.assertFalse(_in_soft_start_window(st_soft, now_ts + 500))  # 680s > 600s
+
+        eco_on_low = {
+            "grid_status": "on",
+            "soc": 55,
+            "ac_enabled": 0,
+            "ac_chg_watts": 800,
+            "max_chg_soc": 80,
+            "watts_in": 400,
+            "watts_out": 10,
+        }
+        acts_soft = plan_ecoflow_actions(
+            cfg_eco,
+            eco_on_low,
+            [],
+            datetime(2026, 12, 9, 18, 5, tzinfo=KYIV_TZ),
+            {"router_reserve_25": False},
+            state=st_soft,
+            now_ts=now_ts,
+        )
+        chg_acts = [a for a in acts_soft if a["kind"] == "ac_chg_watts"]
+        self.assertTrue(chg_acts and chg_acts[0]["state_val"] == 250)
+
+        cfg_ouk = Config(
+            telegram_bot_token="t",
+            telegram_chat_id="-1",
+            dtek_city="м. Одеса",
+            dtek_street="s",
+            dtek_house="1",
+            gist_id="",
+            gist_token="",
+            ecoflow_access_key="",
+            ecoflow_secret_key="",
+            ecoflow_sn="",
+            oukitel_email="a@b.c",
+            oukitel_password="pw",
+            oukitel_region="eu",
+            oukitel_auto_control=True,
+        )
+        ouk_on = {"api_ok": True, "grid_status": "on", "soc": 55, "ac_enabled": 0, "ac_chg_limit": 100}
+        with patch("oukitel_client.OukitelClient.set_ac_charging_limit", return_value={"ok": True}) as mock_ouk_lim:
+            res_ouk = apply_oukitel_actions(
+                cfg_ouk,
+                ouk_on,
+                [],
+                datetime(2026, 12, 9, 18, 5, tzinfo=KYIV_TZ),
+                {},
+                state=st_soft,
+                now_ts=now_ts,
+            )
+            mock_ouk_lim.assert_called_once_with(25)
+            self.assertTrue(any("мягкий старт" in x or "25%" in x for x in res_ouk))
+
+        # 4. Fully recharged alert
+        rech_msg = build_stations_recharged_message(
+            {"grid_status": "on", "soc": 100, "watts_in": 0, "watts_out": 5},
+            {"grid_status": "on", "soc": 99, "watts_in": 0, "watts_out": 10},
+        )
+        self.assertIn("Станции полностью зарядились", rech_msg)
+        self.assertIn("100%", rech_msg)
+        self.assertIn("99%", rech_msg)
+        self.assertNotIn("Вт", rech_msg)
+
+        # 5. Outage history verdicts & 7-day daily_history rollover
+        st_hist = _merge_defaults({})
+        dtek_h = {
+            "date_today": "2026-12-09",
+            "schedule_today": [{"start": "14:00", "end": "18:00"}],
+        }
+        t_1400 = datetime(2026, 12, 9, 14, 0, tzinfo=KYIV_TZ).timestamp()
+        # Exact match -> По графику
+        e1 = record_outage_history_entry(
+            st_hist, dtek_h, t_1400, t_1400 + 4 * 3600 + 180, 243, datetime(2026, 12, 9, 18, 3, tzinfo=KYIV_TZ)
+        )
+        self.assertIn("По графику", e1["verdict"])
+        # Early restoration -> раньше
+        e2 = record_outage_history_entry(
+            st_hist, dtek_h, t_1400, t_1400 + 3 * 3600 + 1800, 210, datetime(2026, 12, 9, 17, 30, tzinfo=KYIV_TZ)
+        )
+        self.assertIn("раньше", e2["verdict"])
+        # Delay -> Задержка
+        e3 = record_outage_history_entry(
+            st_hist, dtek_h, t_1400, t_1400 + 4 * 3600 + 1500, 265, datetime(2026, 12, 9, 18, 25, tzinfo=KYIV_TZ)
+        )
+        self.assertIn("Задержка", e3["verdict"])
+        # Unscheduled -> Вне графика
+        t_0900 = datetime(2026, 12, 9, 9, 0, tzinfo=KYIV_TZ).timestamp()
+        e4 = record_outage_history_entry(
+            st_hist, dtek_h, t_0900, t_0900 + 1800, 30, datetime(2026, 12, 9, 9, 30, tzinfo=KYIV_TZ)
+        )
+        self.assertIn("Вне графика", e4["verdict"])
+        self.assertEqual(len(st_hist["outage_history"]), 4)
+
+        st_roll = _merge_defaults({
+            "stats": {"date": "2026-12-08", "outages_count": 2, "outage_minutes": 210},
+            "daily_history": [],
+        })
+        _rollover_daily_stats(st_roll, "2026-12-09")
+        self.assertEqual(len(st_roll["daily_history"]), 1)
+        self.assertEqual(st_roll["daily_history"][0]["date"], "2026-12-08")
+        self.assertEqual(st_roll["daily_history"][0]["minutes"], 210)
+
+        # 6. BMS health fields parsing (EcoFlow cycles/soh/cell_delta_mv & OUKITEL firmware versions)
+        ef_health = parse_ecoflow_quota({
+            "pd.soc": 90,
+            "inv.acInVol": 225000,
+            "bms_bmsStatus.cycles": 47,
+            "bms_bmsStatus.soh": 99,
+            "bms_bmsStatus.maxCellVol": 3340,
+            "bms_bmsStatus.minCellVol": 3328,
+        })
+        self.assertEqual(ef_health["cycles"], 47)
+        self.assertEqual(ef_health["soh"], 99)
+        self.assertEqual(ef_health["cell_delta_mv"], 12)
+
+        ouk_health = parse_oukitel_telemetry(
+            {
+                "deviceData": {},
+                "customizeTslInfo": [
+                    {"resourceCode": "battery_percentage", "dataType": "INT", "resourceValce": "92"},
+                    {"resourceCode": "BMS_Version", "dataType": "INT", "resourceValce": "305"},
+                    {"resourceCode": "AC_Version", "dataType": "INT", "resourceValce": "106"},
+                ],
+            },
+            device_online=True,
+        )
+        self.assertEqual(ouk_health["bms_version"], 305)
+        self.assertEqual(ouk_health["ac_version"], 106)
 
 
 if __name__ == "__main__":

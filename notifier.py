@@ -253,10 +253,86 @@ def _calculate_minutes_off(slots: list[dict[str, str]] | None) -> int:
     return total
 
 
+def evaluate_station_runway(
+    station: dict[str, Any] | None,
+    battery_wh: int,
+    min_reserve_pct: int,
+    dtek: dict[str, Any] | None,
+    now_kyiv: datetime | None = None,
+) -> dict[str, Any]:
+    """Compare station battery runway against active/covering DTEK scheduled restoration time."""
+    if not isinstance(station, dict):
+        return {"est_remain_min": None, "min_until_on": None, "end_hhmm": None, "verdict": "", "status": "none"}
+
+    now = now_kyiv or datetime.now(KYIV_TZ)
+    rem_raw = station.get("remain_minutes")
+    est_remain_min: int | None = None
+    if rem_raw is not None:
+        try:
+            ri = int(round(float(rem_raw)))
+            if 0 < ri < 5940:
+                est_remain_min = ri
+        except (TypeError, ValueError):
+            pass
+
+    if est_remain_min is None:
+        soc = station.get("soc")
+        w_out = station.get("watts_out")
+        if soc is not None and w_out is not None and float(w_out) > 5.0:
+            usable_wh = float(battery_wh) * max(0.0, (float(soc) - float(min_reserve_pct)) / 100.0) * 0.85
+            est_remain_min = max(1, int(round((usable_wh / float(w_out)) * 60.0)))
+
+    end_dt: datetime | None = None
+    end_hhmm: str | None = None
+    if isinstance(dtek, dict):
+        today_str = dtek.get("date_today") or now.strftime("%Y-%m-%d")
+        tmrw_str = dtek.get("date_tomorrow") or (now + timedelta(days=1)).strftime("%Y-%m-%d")
+        for d_str, key in ((today_str, "schedule_today"), (tmrw_str, "schedule_tomorrow")):
+            for slot in dtek.get(key) or []:
+                s_dt = _parse_slot_dt_kyiv(d_str, slot.get("start", ""))
+                e_dt = _parse_slot_dt_kyiv(d_str, slot.get("end", ""))
+                if not s_dt or not e_dt:
+                    continue
+                if e_dt <= s_dt:
+                    e_dt += timedelta(days=1)
+                if (s_dt - timedelta(minutes=15)) <= now < e_dt:
+                    end_dt = e_dt
+                    end_hhmm = slot.get("end")
+                    break
+            if end_dt is not None:
+                break
+
+    min_until_on: int | None = None
+    verdict = ""
+    status = "none"
+    if est_remain_min is not None and end_dt is not None and end_hhmm:
+        min_until_on = max(1, int(round((end_dt - now).total_seconds() / 60.0)))
+        if est_remain_min >= min_until_on + 20:
+            verdict = f"✅ хватит до включения в {end_hhmm}"
+            status = "ok"
+        elif est_remain_min >= min_until_on - 15:
+            verdict = f"🟡 впритык до {end_hhmm}"
+            status = "tight"
+        else:
+            deplete_dt = now + timedelta(minutes=est_remain_min)
+            verdict = f"⚠️ сядет раньше {end_hhmm} (~в {deplete_dt.strftime('%H:%M')})"
+            status = "short"
+
+    return {
+        "est_remain_min": est_remain_min,
+        "min_until_on": min_until_on,
+        "end_hhmm": end_hhmm,
+        "verdict": verdict,
+        "status": status,
+    }
+
+
 def format_ecoflow_line(
     eco: dict[str, Any] | None,
     include_voltage: bool = False,
     effective_grid: str | None = None,
+    dtek: dict[str, Any] | None = None,
+    now_kyiv: datetime | None = None,
 ) -> str:
     if not eco:
         return ""
@@ -267,45 +343,37 @@ def format_ecoflow_line(
     soc = eco.get("soc")
     soc_str = f"{soc}%" if soc is not None else "?%"
     w_in = eco.get("watts_in")
-    w_out = eco.get("watts_out")
     rem = eco.get("remain_minutes")
-    vol = eco.get("ac_in_vol_v")
     ac_on = eco.get("ac_enabled")
 
     eff_gs = effective_grid if gs == "unknown" and effective_grid in ("on", "off") else gs
     if eff_gs == "off":
-        src_phrase = "работает от батареи"
-    elif eff_gs == "unknown":
-        src_phrase = "в ожидании"
-    else:
-        src_phrase = f"от сети ({vol:.0f} В)" if (include_voltage and vol is not None) else "от сети"
-    head = f"🔋 <b>EcoFlow: {soc_str}</b> · {src_phrase}"
+        head = f"🔋 <b>EcoFlow: {soc_str}</b> · от батареи"
+        rw = evaluate_station_runway(eco, 768, 25, dtek, now_kyiv)
+        sub_lines: list[str] = []
+        if rw["est_remain_min"] is not None:
+            sub_lines.append(f"хватит на ~{format_duration_minutes(rw['est_remain_min'])}")
+        if rw["verdict"]:
+            sub_lines.append(rw["verdict"])
+        return f"{head}\n" + "\n".join(sub_lines) if sub_lines else head
 
-    details: list[str] = []
-    if eff_gs == "off":
-        if w_out is not None:
-            details.append(f"нагрузка {w_out} Вт" if w_out > 0 else "без нагрузки")
-        if rem is not None:
-            details.append(f"хватит на ~{format_duration_minutes(rem)}")
-    else:
-        if w_in is not None and w_in > 5 and (soc is None or int(soc) < 99):
-            rem_chg = f", ~{format_duration_minutes(rem)}" if rem is not None else ""
-            details.append(f"заряжается ({w_in} Вт){rem_chg}")
-        elif w_out is not None:
-            details.append(f"нагрузка {w_out} Вт" if w_out > 0 else "без нагрузки")
-        if ac_on is not None and int(ac_on) == 1:
-            details.append("розетки 220В вкл")
-    temp_c = eco.get("temp_c")
-    if temp_c is not None:
-        t_i = int(temp_c)
-        details.append(f"{'🔥' if t_i >= 45 else '🌡'} {t_i}°C")
-    return f"{head}\n{' · '.join(details)}" if details else head
+    if eff_gs == "unknown":
+        return f"🔋 <b>EcoFlow: {soc_str}</b> · в ожидании"
+
+    if w_in is not None and w_in > 5 and (soc is None or int(soc) < 99):
+        rem_tail = f" (~{format_duration_minutes(rem)})" if rem is not None else ""
+        return f"🔋 <b>EcoFlow: {soc_str}</b> · заряжается{rem_tail}"
+
+    ac_tail = " · розетки 220В вкл" if (ac_on is not None and int(ac_on) == 1) else ""
+    return f"🔋 <b>EcoFlow: {soc_str}</b> · от сети{ac_tail}"
 
 
 def format_oukitel_line(
     ouk: dict[str, Any] | None,
     include_voltage: bool = False,
     effective_grid: str | None = None,
+    dtek: dict[str, Any] | None = None,
+    now_kyiv: datetime | None = None,
 ) -> str:
     if not ouk:
         return ""
@@ -316,41 +384,39 @@ def format_oukitel_line(
     soc = ouk.get("soc")
     soc_str = f"{soc}%" if soc is not None else "?%"
     w_in = ouk.get("watts_in")
-    w_out = ouk.get("watts_out")
     rem = ouk.get("remain_minutes")
     ac_on = ouk.get("ac_enabled")
 
     eff_gs = effective_grid if gs == "unknown" and effective_grid in ("on", "off") else gs
-    if eff_gs == "off":
-        src_phrase = "работает от батареи"
-    elif gs == "unknown" and eff_gs != "on":
-        src_phrase = "в ожидании"
-    else:
-        src_phrase = "от сети"
-    head = f"🔋 <b>OUKITEL: {soc_str}</b> · {src_phrase}"
-
-    details: list[str] = []
-    if eff_gs == "off":
-        if w_out is not None:
-            details.append(f"нагрузка {w_out} Вт" if w_out > 0 else "без нагрузки")
-        if rem is not None:
-            details.append(f"хватит на ~{format_duration_minutes(rem)}")
-    else:
-        if eff_gs == "on" and w_in is not None and w_in > 5 and (soc is None or int(soc) < 99):
-            rem_chg = f", ~{format_duration_minutes(rem)}" if rem is not None else ""
-            details.append(f"заряжается ({w_in} Вт){rem_chg}")
-        elif w_out is not None and (gs != "unknown" or w_out > 0):
-            details.append(f"нагрузка {w_out} Вт" if w_out > 0 else "без нагрузки")
-        if ac_on is not None and int(ac_on) == 1:
-            details.append("розетки 220В вкл")
-    temp_c = ouk.get("temp_c")
-    if temp_c is not None:
-        t_i = int(temp_c)
-        details.append(f"{'🔥' if t_i >= 45 else '🌡'} {t_i}°C")
+    stale_line = ""
     if ouk.get("is_stale") and ouk.get("telemetry_age_sec"):
         age_min = max(1, int(round(float(ouk["telemetry_age_sec"]) / 60.0)))
-        details.append(f"обновлено ~{age_min} мин назад")
-    return f"{head}\n{' · '.join(details)}" if details else head
+        stale_line = f"обновлено ~{age_min} мин назад"
+
+    if eff_gs == "off":
+        head = f"🔋 <b>OUKITEL: {soc_str}</b> · от батареи"
+        rw = evaluate_station_runway(ouk, 1024, 10, dtek, now_kyiv)
+        sub_lines: list[str] = []
+        if rw["est_remain_min"] is not None:
+            sub_lines.append(f"хватит на ~{format_duration_minutes(rw['est_remain_min'])}")
+        if rw["verdict"]:
+            sub_lines.append(rw["verdict"])
+        if stale_line:
+            sub_lines.append(stale_line)
+        return f"{head}\n" + "\n".join(sub_lines) if sub_lines else head
+
+    if gs == "unknown" and eff_gs != "on":
+        head = f"🔋 <b>OUKITEL: {soc_str}</b> · в ожидании"
+        return f"{head}\n{stale_line}" if stale_line else head
+
+    if eff_gs == "on" and w_in is not None and w_in > 5 and (soc is None or int(soc) < 99):
+        rem_tail = f" (~{format_duration_minutes(rem)})" if rem is not None else ""
+        head = f"🔋 <b>OUKITEL: {soc_str}</b> · заряжается{rem_tail}"
+        return f"{head}\n{stale_line}" if stale_line else head
+
+    ac_tail = " · розетки 220В вкл" if (ac_on is not None and int(ac_on) == 1) else ""
+    head = f"🔋 <b>OUKITEL: {soc_str}</b> · от сети{ac_tail}"
+    return f"{head}\n{stale_line}" if stale_line else head
 
 
 def _pick_primary_station(eco: dict[str, Any] | None, ouk: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -370,12 +436,26 @@ def _format_station_lines(
     ouk: dict[str, Any] | None,
     include_voltage: bool = False,
     effective_grid: str | None = None,
+    dtek: dict[str, Any] | None = None,
+    now_kyiv: datetime | None = None,
 ) -> list[str]:
     lines: list[str] = []
-    eco_line = format_ecoflow_line(eco, include_voltage=include_voltage, effective_grid=effective_grid)
+    eco_line = format_ecoflow_line(
+        eco,
+        include_voltage=include_voltage,
+        effective_grid=effective_grid,
+        dtek=dtek,
+        now_kyiv=now_kyiv,
+    )
     if eco_line:
         lines.append(eco_line)
-    ouk_line = format_oukitel_line(ouk, include_voltage=include_voltage, effective_grid=effective_grid)
+    ouk_line = format_oukitel_line(
+        ouk,
+        include_voltage=include_voltage,
+        effective_grid=effective_grid,
+        dtek=dtek,
+        now_kyiv=now_kyiv,
+    )
     if ouk_line:
         lines.append(ouk_line)
     return lines
@@ -783,7 +863,9 @@ def build_pinned_dashboard(
         lines.append("🗓 <b>Завтра:</b> график ещё не опубликовали")
 
     station_lines = (
-        _format_station_lines(eco, ouk, include_voltage=True, effective_grid=eff_grid)
+        _format_station_lines(
+            eco, ouk, include_voltage=False, effective_grid=eff_grid, dtek=dtek, now_kyiv=now
+        )
         if mode == "HYBRID"
         else []
     )
@@ -978,9 +1060,10 @@ def build_grid_off_message(
     eco: dict[str, Any] | None,
     ouk: dict[str, Any] | None = None,
 ) -> str:
+    now = datetime.now(KYIV_TZ)
     lines = ["🔴 <b>Свет пропал</b>", ""]
-    lines.extend(format_dtek_block(dtek, include_schedule=True))
-    st_lines = _format_station_lines(eco, ouk)
+    lines.extend(format_dtek_block(dtek, include_schedule=True, now_kyiv=now))
+    st_lines = _format_station_lines(eco, ouk, effective_grid="off", dtek=dtek, now_kyiv=now)
     if st_lines:
         lines.append("")
         lines.extend(st_lines)
@@ -1114,6 +1197,29 @@ def build_tomorrow_schedule_message(dtek: dict[str, Any]) -> str:
         f"🗓 <b>График на завтра{queue_str}</b>",
         "",
         *format_day_visual_schedule("🗓", "Завтра", dtek.get("date_tomorrow"), slots, now_hour=None),
+    ])
+
+
+def build_router_reserve_message(soc: int) -> str:
+    return "\n".join([
+        "🛡 <b>Резерв для Wi-Fi роутера</b>",
+        f"Заряд EcoFlow снизился до <b>{int(soc)}%</b> — розетки 220В отключены автоматически, чтобы сохранить домашний интернет ещё на ~15–20 часов.",
+    ])
+
+
+def build_stations_recharged_message(
+    eco: dict[str, Any] | None,
+    ouk: dict[str, Any] | None = None,
+) -> str:
+    parts: list[str] = []
+    if eco and eco.get("soc") is not None:
+        parts.append(f"EcoFlow — <b>{int(eco['soc'])}%</b>")
+    if ouk and ouk.get("soc") is not None:
+        parts.append(f"OUKITEL — <b>{int(ouk['soc'])}%</b>")
+    joined = " · ".join(parts) if parts else "100%"
+    return "\n".join([
+        "🔋 <b>Станции полностью зарядились</b>",
+        f"{joined} — готовы к следующему отключению.",
     ])
 
 
@@ -1447,6 +1553,19 @@ def update_chat_title(
     return note
 
 
+def unpin_telegram_message(cfg: Config, message_id: int | None) -> None:
+    if not message_id or not cfg.telegram_bot_token or not cfg.telegram_chat_id:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{cfg.telegram_bot_token}/unpinChatMessage",
+            json={"chat_id": cfg.telegram_chat_id, "message_id": int(message_id)},
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
 def sync_dashboard_and_title(
     cfg: Config,
     state: dict[str, Any],
@@ -1457,11 +1576,16 @@ def sync_dashboard_and_title(
     reply_markup: dict[str, Any] | None = None,
     voltage_anomaly: bool = False,
     ouk: dict[str, Any] | None = None,
+    force_repin_morning: bool = False,
 ) -> tuple[int | None, str, str]:
-    """Update pinned dashboard in-place cleanly; only touch chat title if AUTO_CHAT_TITLE=true."""
+    """Update pinned dashboard in-place cleanly (or rotate pin for morning briefing); only touch chat title if AUTO_CHAT_TITLE=true."""
+    existing_pin = state.get("pinned_message_id")
+    if force_repin_morning and existing_pin:
+        unpin_telegram_message(cfg, existing_pin)
+        existing_pin = None
     new_pinned_id, dash_note, pin_act = _try_edit_or_send_dashboard(
         cfg,
-        state.get("pinned_message_id"),
+        existing_pin,
         dashboard_html,
         reply_markup=reply_markup,
     )

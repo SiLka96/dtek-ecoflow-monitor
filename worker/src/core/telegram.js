@@ -267,7 +267,79 @@ function calculateMinutesOff(slots) {
   return total;
 }
 
-export function formatEcoflowLine(eco, includeVoltage = false, effectiveGrid = null) {
+export function evaluateStationRunway(station, batteryWh, minReservePct, dtek, nowDate = new Date()) {
+  if (!station || typeof station !== "object") {
+    return { est_remain_min: null, min_until_on: null, end_hhmm: null, verdict: "", status: "none" };
+  }
+  const nowMs = nowDate.getTime();
+  let estRemainMin = null;
+  if (station.remain_minutes !== null && station.remain_minutes !== undefined) {
+    const ri = Math.round(Number(station.remain_minutes));
+    if (Number.isFinite(ri) && ri > 0 && ri < 5940) estRemainMin = ri;
+  }
+  if (estRemainMin === null) {
+    const soc = station.soc;
+    const wOut = station.watts_out;
+    if (soc !== null && soc !== undefined && wOut !== null && wOut !== undefined && Number(wOut) > 5) {
+      const usableWh = Number(batteryWh) * Math.max(0, (Number(soc) - Number(minReservePct)) / 100) * 0.85;
+      estRemainMin = Math.max(1, Math.round((usableWh / Number(wOut)) * 60));
+    }
+  }
+
+  let endMs = null;
+  let endHhmm = null;
+  if (dtek && typeof dtek === "object") {
+    const pToday = getKyivParts(nowDate);
+    const pTmrw = getKyivParts(new Date(nowMs + 86400000));
+    const todayStr = dtek.date_today || `${pToday.year}-${pToday.month}-${pToday.day}`;
+    const tmrwStr = dtek.date_tomorrow || `${pTmrw.year}-${pTmrw.month}-${pTmrw.day}`;
+    for (const [dStr, key] of [
+      [todayStr, "schedule_today"],
+      [tmrwStr, "schedule_tomorrow"],
+    ]) {
+      for (const slot of dtek[key] || []) {
+        const sMs = parseKyivSlotEpochMs(dStr, slot.start);
+        let eMs = parseKyivSlotEpochMs(dStr, slot.end);
+        if (sMs === null || eMs === null) continue;
+        if (eMs <= sMs) eMs += 86400000;
+        if (sMs - 15 * 60000 <= nowMs && nowMs < eMs) {
+          endMs = eMs;
+          endHhmm = slot.end;
+          break;
+        }
+      }
+      if (endMs !== null) break;
+    }
+  }
+
+  let minUntilOn = null;
+  let verdict = "";
+  let status = "none";
+  if (estRemainMin !== null && endMs !== null && endHhmm) {
+    minUntilOn = Math.max(1, Math.round((endMs - nowMs) / 60000));
+    if (estRemainMin >= minUntilOn + 20) {
+      verdict = `✅ хватит до включения в ${endHhmm}`;
+      status = "ok";
+    } else if (estRemainMin >= minUntilOn - 15) {
+      verdict = `🟡 впритык до ${endHhmm}`;
+      status = "tight";
+    } else {
+      const depP = getKyivParts(new Date(nowMs + estRemainMin * 60000));
+      verdict = `⚠️ сядет раньше ${endHhmm} (~в ${depP.hour}:${depP.minute})`;
+      status = "short";
+    }
+  }
+
+  return {
+    est_remain_min: estRemainMin,
+    min_until_on: minUntilOn,
+    end_hhmm: endHhmm,
+    verdict,
+    status,
+  };
+}
+
+export function formatEcoflowLine(eco, includeVoltage = false, effectiveGrid = null, dtek = null, nowDate = new Date()) {
   if (!eco) return "";
   const gs = eco.grid_status;
   if (gs === "offline") {
@@ -275,49 +347,30 @@ export function formatEcoflowLine(eco, includeVoltage = false, effectiveGrid = n
   }
   const socStr = eco.soc !== null && eco.soc !== undefined ? `${eco.soc}%` : "?%";
   const wIn = eco.watts_in;
-  const wOut = eco.watts_out;
   const rem = eco.remain_minutes;
-  const vol = eco.ac_in_vol_v;
   const acOn = eco.ac_enabled;
-
   const effGs = gs === "unknown" && (effectiveGrid === "on" || effectiveGrid === "off") ? effectiveGrid : gs;
-  let srcPhrase;
-  if (effGs === "off") {
-    srcPhrase = "работает от батареи";
-  } else if (effGs === "unknown") {
-    srcPhrase = "в ожидании";
-  } else {
-    srcPhrase = includeVoltage && vol !== null && vol !== undefined ? `от сети (${Math.round(vol)} В)` : "от сети";
-  }
-  const head = `🔋 <b>EcoFlow: ${socStr}</b> · ${srcPhrase}`;
 
-  const details = [];
   if (effGs === "off") {
-    if (wOut !== null && wOut !== undefined) {
-      details.push(wOut > 0 ? `нагрузка ${wOut} Вт` : "без нагрузки");
-    }
-    if (rem !== null && rem !== undefined) {
-      details.push(`хватит на ~${formatDurationMinutes(rem)}`);
-    }
-  } else {
-    if (wIn !== null && wIn !== undefined && wIn > 5 && (eco.soc === null || eco.soc === undefined || Number(eco.soc) < 99)) {
-      const remChg = rem !== null && rem !== undefined ? `, ~${formatDurationMinutes(rem)}` : "";
-      details.push(`заряжается (${wIn} Вт)${remChg}`);
-    } else if (wOut !== null && wOut !== undefined) {
-      details.push(wOut > 0 ? `нагрузка ${wOut} Вт` : "без нагрузки");
-    }
-    if (acOn !== null && acOn !== undefined && Number(acOn) === 1) {
-      details.push("розетки 220В вкл");
-    }
+    const head = `🔋 <b>EcoFlow: ${socStr}</b> · от батареи`;
+    const rw = evaluateStationRunway(eco, 768, 25, dtek, nowDate);
+    const sub = [];
+    if (rw.est_remain_min !== null) sub.push(`хватит на ~${formatDurationMinutes(rw.est_remain_min)}`);
+    if (rw.verdict) sub.push(rw.verdict);
+    return sub.length > 0 ? `${head}\n${sub.join("\n")}` : head;
   }
-  if (eco.temp_c !== null && eco.temp_c !== undefined) {
-    const ti = Math.round(Number(eco.temp_c));
-    details.push(`${ti >= 45 ? "🔥" : "🌡"} ${ti}°C`);
+  if (effGs === "unknown") {
+    return `🔋 <b>EcoFlow: ${socStr}</b> · в ожидании`;
   }
-  return details.length > 0 ? `${head}\n${details.join(" · ")}` : head;
+  if (wIn !== null && wIn !== undefined && wIn > 5 && (eco.soc === null || eco.soc === undefined || Number(eco.soc) < 99)) {
+    const remTail = rem !== null && rem !== undefined ? ` (~${formatDurationMinutes(rem)})` : "";
+    return `🔋 <b>EcoFlow: ${socStr}</b> · заряжается${remTail}`;
+  }
+  const acTail = acOn !== null && acOn !== undefined && Number(acOn) === 1 ? " · розетки 220В вкл" : "";
+  return `🔋 <b>EcoFlow: ${socStr}</b> · от сети${acTail}`;
 }
 
-export function formatOukitelLine(ouk, includeVoltage = false, effectiveGrid = null) {
+export function formatOukitelLine(ouk, includeVoltage = false, effectiveGrid = null, dtek = null, nowDate = new Date()) {
   if (!ouk) return "";
   const gs = ouk.grid_status;
   if (gs === "offline") {
@@ -325,49 +378,35 @@ export function formatOukitelLine(ouk, includeVoltage = false, effectiveGrid = n
   }
   const socStr = ouk.soc !== null && ouk.soc !== undefined ? `${ouk.soc}%` : "?%";
   const wIn = ouk.watts_in;
-  const wOut = ouk.watts_out;
   const rem = ouk.remain_minutes;
   const acOn = ouk.ac_enabled;
-
   const effGs = gs === "unknown" && (effectiveGrid === "on" || effectiveGrid === "off") ? effectiveGrid : gs;
-  let srcPhrase;
-  if (effGs === "off") {
-    srcPhrase = "работает от батареи";
-  } else if (gs === "unknown" && effGs !== "on") {
-    srcPhrase = "в ожидании";
-  } else {
-    srcPhrase = "от сети";
-  }
-  const head = `🔋 <b>OUKITEL: ${socStr}</b> · ${srcPhrase}`;
+  const staleLine =
+    ouk.is_stale && ouk.telemetry_age_sec
+      ? `обновлено ~${Math.max(1, Math.round(Number(ouk.telemetry_age_sec) / 60))} мин назад`
+      : "";
 
-  const details = [];
   if (effGs === "off") {
-    if (wOut !== null && wOut !== undefined) {
-      details.push(wOut > 0 ? `нагрузка ${wOut} Вт` : "без нагрузки");
-    }
-    if (rem !== null && rem !== undefined) {
-      details.push(`хватит на ~${formatDurationMinutes(rem)}`);
-    }
-  } else {
-    if (effGs === "on" && wIn !== null && wIn !== undefined && wIn > 5 && (ouk.soc === null || ouk.soc === undefined || Number(ouk.soc) < 99)) {
-      const remChg = rem !== null && rem !== undefined ? `, ~${formatDurationMinutes(rem)}` : "";
-      details.push(`заряжается (${wIn} Вт)${remChg}`);
-    } else if (wOut !== null && wOut !== undefined && (gs !== "unknown" || wOut > 0)) {
-      details.push(wOut > 0 ? `нагрузка ${wOut} Вт` : "без нагрузки");
-    }
-    if (acOn !== null && acOn !== undefined && Number(acOn) === 1) {
-      details.push("розетки 220В вкл");
-    }
+    const head = `🔋 <b>OUKITEL: ${socStr}</b> · от батареи`;
+    const rw = evaluateStationRunway(ouk, 1024, 10, dtek, nowDate);
+    const sub = [];
+    if (rw.est_remain_min !== null) sub.push(`хватит на ~${formatDurationMinutes(rw.est_remain_min)}`);
+    if (rw.verdict) sub.push(rw.verdict);
+    if (staleLine) sub.push(staleLine);
+    return sub.length > 0 ? `${head}\n${sub.join("\n")}` : head;
   }
-  if (ouk.temp_c !== null && ouk.temp_c !== undefined) {
-    const ti = Math.round(Number(ouk.temp_c));
-    details.push(`${ti >= 45 ? "🔥" : "🌡"} ${ti}°C`);
+  if (gs === "unknown" && effGs !== "on") {
+    const head = `🔋 <b>OUKITEL: ${socStr}</b> · в ожидании`;
+    return staleLine ? `${head}\n${staleLine}` : head;
   }
-  if (ouk.is_stale && ouk.telemetry_age_sec) {
-    const ageMin = Math.max(1, Math.round(Number(ouk.telemetry_age_sec) / 60));
-    details.push(`обновлено ~${ageMin} мин назад`);
+  if (effGs === "on" && wIn !== null && wIn !== undefined && wIn > 5 && (ouk.soc === null || ouk.soc === undefined || Number(ouk.soc) < 99)) {
+    const remTail = rem !== null && rem !== undefined ? ` (~${formatDurationMinutes(rem)})` : "";
+    const head = `🔋 <b>OUKITEL: ${socStr}</b> · заряжается${remTail}`;
+    return staleLine ? `${head}\n${staleLine}` : head;
   }
-  return details.length > 0 ? `${head}\n${details.join(" · ")}` : head;
+  const acTail = acOn !== null && acOn !== undefined && Number(acOn) === 1 ? " · розетки 220В вкл" : "";
+  const head = `🔋 <b>OUKITEL: ${socStr}</b> · от сети${acTail}`;
+  return staleLine ? `${head}\n${staleLine}` : head;
 }
 
 function pickPrimaryStation(eco, ouk) {
@@ -779,11 +818,11 @@ export function buildPinnedDashboard(cfg, dtek, eco, state = null, nowDate = new
 
   const stationLines = [];
   if (cfg.ecoflowActive && eco) {
-    const line = formatEcoflowLine(eco, true, effGrid);
+    const line = formatEcoflowLine(eco, false, effGrid, dtek, nowDate);
     if (line) stationLines.push(line);
   }
   if (cfg.oukitelActive && ouk) {
-    const line = formatOukitelLine(ouk, true, effGrid);
+    const line = formatOukitelLine(ouk, false, effGrid, dtek, nowDate);
     if (line) stationLines.push(line);
   }
   if (stationLines.length > 0) {
@@ -845,10 +884,10 @@ export function buildStatusMessage(cfg, dtek, eco, state = null, nowDate = new D
   lines.push("");
   lines.push(...formatDtekBlock(dtek, false));
   if (cfg.ecoflowActive) {
-    lines.push("", formatEcoflowLine(eco, true, effGrid) || "🔋 <b>EcoFlow:</b> нет данных");
+    lines.push("", formatEcoflowLine(eco, false, effGrid, dtek, nowDate) || "🔋 <b>EcoFlow:</b> нет данных");
   }
   if (cfg.oukitelActive) {
-    lines.push("", formatOukitelLine(ouk, true, effGrid) || "🔋 <b>OUKITEL:</b> нет данных");
+    lines.push("", formatOukitelLine(ouk, false, effGrid, dtek, nowDate) || "🔋 <b>OUKITEL:</b> нет данных");
   }
   const ctrlLines = formatControlStatusLines(state, nowDate);
   if (ctrlLines.length > 0) {

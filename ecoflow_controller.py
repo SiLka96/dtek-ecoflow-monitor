@@ -33,6 +33,19 @@ def _minutes_until_next_outage(slots_with_dt: list[dict[str, Any]], now_kyiv: da
     return min(upcoming) if upcoming else None
 
 
+def _in_soft_start_window(state: dict[str, Any] | None, cur_ts: float) -> bool:
+    if not isinstance(state, dict) or not state.get("soft_start_enabled", True):
+        return False
+    restored_ts = state.get("last_grid_restored_ts")
+    if restored_ts is None:
+        return False
+    try:
+        elapsed = cur_ts - float(restored_ts)
+        return 0.0 <= elapsed < 600.0
+    except (TypeError, ValueError):
+        return False
+
+
 def _is_economy_emergency(state: dict[str, Any] | None, now_ts: float | None = None) -> bool:
     if not isinstance(state, dict):
         return False
@@ -170,6 +183,17 @@ def plan_ecoflow_actions(
             target_watts = cfg.ecoflow_quiet_watts
             watts_reason = "тихая зарядка"
 
+        cur_ts_soft = float(now_ts) if now_ts is not None else time.time()
+        if (
+            target_watts is not None
+            and chg_pause_flag == 0
+            and not is_overheated
+            and _in_soft_start_window(state, cur_ts_soft)
+            and target_watts > cfg.ecoflow_quiet_watts
+        ):
+            target_watts = cfg.ecoflow_quiet_watts
+            watts_reason = "мягкий старт 10 мин после подачи света"
+
         current_watts = eco.get("slow_chg_watts") if eco.get("slow_chg_watts") is not None else auto_state.get("ac_chg_watts")
         current_pause = int(auto_state.get("chg_pause_flag") or 0)
         if target_watts is not None and (current_watts != target_watts or current_pause != chg_pause_flag):
@@ -221,10 +245,12 @@ def plan_ecoflow_actions(
     mark_survival_auto_off = False
     clear_survival_auto_off = False
 
-    if cfg.ecoflow_survival_ac_off and soc is not None and grid_effectively_off and soc <= min_dsg + 10:
+    reserve_enabled = bool(cfg.ecoflow_survival_ac_off or auto_state.get("router_reserve_25", False))
+    reserve_threshold = max(25, min_dsg + 5) if auto_state.get("router_reserve_25") else (min_dsg + 10)
+    if reserve_enabled and soc is not None and grid_effectively_off and not ac_timer_active and int(soc) <= reserve_threshold:
         if current_ac == 1:
             target_ac = 0
-            ac_reason = "режим выживания роутера (DC работает)"
+            ac_reason = "резерв Wi-Fi роутера (<25%)"
             mark_survival_auto_off = True
     elif ac_timer_expired:
         auto_state["ac_timer_off_at"] = None
@@ -244,21 +270,23 @@ def plan_ecoflow_actions(
             target_ac = 1
             ac_reason = "окончание ночного режима 09:00"
     elif (
-        cfg.ecoflow_survival_ac_off
+        reserve_enabled
         and grid_allows_charge
         and auto_state.get("survival_ac_auto_off")
         and not ac_timer_active
+        and not (night_ac_off and is_night)
     ):
         clear_survival_auto_off = True
         if current_ac == 0:
             target_ac = 1
-            ac_reason = "восстановление AC-розеток после режима выживания"
+            ac_reason = "восстановление AC-розеток после резерва роутера"
 
     if clear_night_auto_off:
         auto_state["night_ac_auto_off"] = False
         auto_state["night_ac_applied_date"] = None
     if clear_survival_auto_off:
         auto_state["survival_ac_auto_off"] = False
+        auto_state["survival_notified"] = False
 
     if target_ac is not None and current_ac != target_ac:
         actions.append({

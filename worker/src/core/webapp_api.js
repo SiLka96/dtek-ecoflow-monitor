@@ -14,6 +14,7 @@ import {
 } from "./oukitel.js";
 import {
   calculateHoursOff,
+  evaluateStationRunway,
   formatDtekCountdown,
   formatKyivHHMM,
   getKyivParts,
@@ -29,6 +30,12 @@ import {
   syncPinnedDashboard,
 } from "./router.js";
 import { authenticateWebAppRequest } from "./webapp_auth.js";
+import {
+  build7DayChart,
+  buildScriptableCode,
+  computeSafeLightWindows,
+  deriveCapabilityToken,
+} from "./webapp_extras.js";
 
 const DTEK_COOLDOWN_SEC = 120;
 const MANUAL_OVERRIDE_TTL_SEC = 2 * 3600;
@@ -68,7 +75,7 @@ function computeLiveTodayMinutes(state, nowSec) {
   return tMin;
 }
 
-export function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate = new Date()) {
+export async function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate = new Date(), originUrl = "") {
   const nowSec = Math.floor(nowDate.getTime() / 1000);
   const kp = getKyivParts(nowDate);
   const dtek = state?.dtek_cache || null;
@@ -85,6 +92,22 @@ export function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate = new D
   const oukSt = state?.oukitel || {};
   const todaySlots = Array.isArray(dtek?.schedule_today) ? dtek.schedule_today : [];
   const tmrwSlots = Array.isArray(dtek?.schedule_tomorrow) ? dtek.schedule_tomorrow : [];
+  const todayMinLive = computeLiveTodayMinutes(state, nowSec);
+
+  const ecoReservePct = Boolean(ecoCtrl.router_reserve_25 ?? true) ? 25 : 20;
+  const ecoRunway = ecoData ? evaluateStationRunway(ecoData, 768, ecoReservePct, dtek, nowDate) : null;
+  const oukRunway = oukData ? evaluateStationRunway(oukData, 1024, 10, dtek, nowDate) : null;
+
+  const baseOrigin =
+    originUrl ||
+    (cfg.webappUrl ? new URL(cfg.webappUrl).origin : "https://dtek-ecoflow-worker.silka96-power.workers.dev");
+  const [icsToken, widgetToken] = await Promise.all([
+    deriveCapabilityToken(cfg, "ics-calendar-v1"),
+    deriveCapabilityToken(cfg, "ios-widget-v1"),
+  ]);
+  const calHttpsUrl = icsToken ? `${baseOrigin}/calendar/${icsToken}.ics` : "";
+  const calWebcalUrl = calHttpsUrl ? calHttpsUrl.replace(/^https:\/\//i, "webcal://") : "";
+  const widgetUrl = widgetToken ? `${baseOrigin}/api/widget/${widgetToken}` : "";
 
   return {
     ok: true,
@@ -113,8 +136,15 @@ export function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate = new D
         max_chg_soc: ecoData?.max_chg_soc ?? ecoCtrl.max_chg_soc ?? null,
         ac_timer_off_at: ecoCtrl.ac_timer_off_at ?? null,
         night_ac_off: Boolean(ecoCtrl.night_ac_off),
+        router_reserve_25: Boolean(ecoCtrl.router_reserve_25 ?? true),
         quiet_watts: cfg.ecoflowQuietWatts,
         turbo_watts: cfg.ecoflowTurboWatts,
+        runway: ecoRunway,
+        health: {
+          cycles: ecoData?.cycles ?? null,
+          soh: ecoData?.soh ?? null,
+          cell_delta_mv: ecoData?.cell_delta_mv ?? null,
+        },
       },
       oukitel: {
         active: Boolean(cfg.oukitelActive),
@@ -134,6 +164,11 @@ export function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate = new D
         ac_timer_off_at: oukSt.ac_timer_off_at ?? null,
         night_ac_off: Boolean(oukSt.night_ac_off),
         last_wake_ts: oukSt.last_wake_ts ?? null,
+        runway: oukRunway,
+        health: {
+          bms_version: oukData?.bms_version ?? null,
+          ac_version: oukData?.ac_version ?? null,
+        },
       },
     },
     dtek: {
@@ -150,20 +185,35 @@ export function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate = new D
       countdown_text: stripHtml(formatDtekCountdown(dtek, nowDate)),
       last_check_ts: state?.last_dtek_check_ts ?? null,
       cooldown_rem_sec: cooldownRemSec,
+      safe_windows: computeSafeLightWindows(dtek, nowDate),
     },
     stats: {
       today_count: Number(state?.stats?.outages_count || 0),
-      today_minutes: computeLiveTodayMinutes(state, nowSec),
+      today_minutes: todayMinLive,
       yesterday_count: Number(state?.stats?.yesterday_count || 0),
       yesterday_minutes: Number(state?.stats?.yesterday_minutes || 0),
     },
+    history: {
+      daily_7d: build7DayChart(state, todayMinLive, nowDate),
+      outages: Array.isArray(state?.outage_history) ? state.outage_history.slice(0, 15) : [],
+    },
+    appliances: Array.isArray(state?.custom_appliances) ? state.custom_appliances : [],
     settings: {
       auto_control_paused: Boolean(state?.auto_control_paused),
       economy_mode: Boolean(state?.economy_mode),
       oukitel_wake_mode: VALID_WAKE_MODES.has(state?.oukitel_wake_mode)
         ? state.oukitel_wake_mode
         : "smart",
+      router_reserve_25: Boolean(ecoCtrl.router_reserve_25 ?? true),
+      morning_briefing_enabled: Boolean(state?.morning_briefing_enabled ?? true),
+      soft_start_enabled: Boolean(state?.soft_start_enabled ?? true),
       manual_override: state?.manual_override || null,
+    },
+    integrations: {
+      calendar_https_url: calHttpsUrl,
+      calendar_webcal_url: calWebcalUrl,
+      widget_url: widgetUrl,
+      scriptable_code: widgetUrl ? buildScriptableCode(widgetUrl) : "",
     },
   };
 }
@@ -210,7 +260,7 @@ async function handleWebAppStateGet(url, cfg, fetchFn) {
     }
   }
 
-  return jsonResponse(buildWebAppPayload(cfg, finalState, ecoData, oukData, new Date()), 200);
+  return jsonResponse(await buildWebAppPayload(cfg, finalState, ecoData, oukData, new Date(), url.origin), 200);
 }
 
 async function handleWebAppActionPost(request, cfg, fetchFn) {
@@ -248,7 +298,7 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
     return jsonResponse({
       ok: true,
       toast: "📅 Запрос в ДТЭК отправлен (~30–60 сек)",
-      data: buildWebAppPayload(cfg, state, ecoData, oukData, new Date()),
+      data: await buildWebAppPayload(cfg, state, ecoData, oukData, new Date()),
     });
   }
 
@@ -313,7 +363,7 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
     return jsonResponse({
       ok: true,
       toast: `${enabled ? "🟢" : "⭕"} ${portLabel} ${stLabel}: ${enabled ? "ВКЛ" : "ВЫКЛ"}`,
-      data: buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+      data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
     });
   }
 
@@ -348,7 +398,7 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
       return jsonResponse({
         ok: true,
         toast: `⏱ Таймер розеток ${isOuk ? "Oukitel" : "EcoFlow"} отменён`,
-        data: buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+        data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
       });
     }
 
@@ -388,7 +438,7 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
     return jsonResponse({
       ok: true,
       toast: `⏱ Розетки ${isOuk ? "Oukitel" : "EcoFlow"} 220В включены до ${formatKyivHHMM(offAt)}`,
-      data: buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+      data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
     });
   }
 
@@ -432,7 +482,7 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
           cmdRes.ac_chg_limit === 0
             ? "⏸ Oukitel: зарядка на паузе (0% на 2 ч)"
             : `⚡ Oukitel: зарядка ${cmdRes.ac_chg_limit}% (на 2 ч)`,
-        data: buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+        data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
       });
     }
 
@@ -464,7 +514,7 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
     return jsonResponse({
       ok: true,
       toast: `⚡ EcoFlow: зарядка ${watts} Вт (на 2 ч)`,
-      data: buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+      data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
     });
   }
 
@@ -540,7 +590,7 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
         : turnedOffNow
           ? `🌙 Ночь ${label}: ВКЛ — розетки выключены до 09:00`
           : `🌙 Ночной режим ${label} (00–09): ВКЛ`,
-      data: buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+      data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
     });
   }
 
@@ -620,7 +670,7 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
     return jsonResponse({
       ok: true,
       toast: enabled ? "💸 Экономия (заряд 23:00–06:00): ВКЛ" : "⚡ Экономия: ВЫКЛ (обычный режим)",
-      data: buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+      data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
     });
   }
 
@@ -639,7 +689,7 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
     return jsonResponse({
       ok: true,
       toast: paused ? "⏸ Авто-режим поставлен на паузу" : "🤖 Авто-режим включён",
-      data: buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+      data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
     });
   }
 
@@ -665,7 +715,175 @@ async function handleWebAppActionPost(request, cfg, fetchFn) {
     return jsonResponse({
       ok: true,
       toast: labels[mode],
-      data: buildWebAppPayload(cfg, state, ecoData, oukData, new Date()),
+      data: await buildWebAppPayload(cfg, state, ecoData, oukData, new Date()),
+    });
+  }
+
+  if (action === "run_scene") {
+    const scene = String(body?.scene || "").trim().toLowerCase();
+    const pre = await loadState(cfg, fetchFn);
+    if (scene === "leave_home") {
+      const results = [];
+      if (cfg.ecoflowActive && cfg.ecoflowAutoControl) {
+        const r = await setEcoFlowAcEnabled(cfg, 0, fetchFn);
+        if (r.ok) results.push("EcoFlow 220В выкл");
+      }
+      if (cfg.oukitelActive && cfg.oukitelAutoControl) {
+        const r1 = await setOukitelAcEnabled(cfg, pre, false, fetchFn);
+        const r2 = await setOukitelDcEnabled(cfg, pre, false, fetchFn);
+        if (r1.ok || r2.ok) results.push("Oukitel 220В и USB выкл");
+      }
+      const { ecoData, oukData } = await pollStations(cfg, pre, fetchFn, false);
+      if (ecoData?.api_ok) ecoData.ac_enabled = 0;
+      if (oukData?.api_ok) {
+        oukData.ac_enabled = 0;
+        oukData.dc_enabled = 0;
+      }
+      const { state } = await updateState(
+        cfg,
+        (s) => {
+          applyStationSnapshotToState(s, ecoData, oukData);
+          if (s.ecoflow?.auto_ctrl) {
+            s.ecoflow.auto_ctrl.ac_enabled = 0;
+            s.ecoflow.auto_ctrl.ac_timer_off_at = null;
+          }
+          if (s.oukitel) {
+            s.oukitel.ac_enabled = 0;
+            s.oukitel.dc_enabled = 0;
+            s.oukitel.ac_timer_off_at = null;
+          }
+        },
+        fetchFn
+      );
+      const synced = await syncGroupDashboardSafely(cfg, state, ecoData, oukData, fetchFn);
+      return jsonResponse({
+        ok: true,
+        toast: "🏠 Сценарий «Ушли из дома» выполнен (роутер 12В работает)",
+        data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+      });
+    }
+
+    if (scene === "full_charge") {
+      if (cfg.ecoflowActive && cfg.ecoflowAutoControl) {
+        await setEcoFlowMaxChgSoc(cfg, 100, fetchFn);
+        await setEcoFlowAcChargeWatts(cfg, cfg.ecoflowTurboWatts, fetchFn, 0);
+      }
+      if (cfg.oukitelActive && cfg.oukitelAutoControl) {
+        await setOukitelChargeLimit(cfg, pre, 100, fetchFn);
+      }
+      const { ecoData, oukData } = await pollStations(cfg, pre, fetchFn, false);
+      if (ecoData?.api_ok) {
+        ecoData.slow_chg_watts = cfg.ecoflowTurboWatts;
+        ecoData.max_chg_soc = 100;
+      }
+      if (oukData?.api_ok) oukData.ac_chg_limit = 100;
+      const { state } = await updateState(
+        cfg,
+        (s) => {
+          applyStationSnapshotToState(s, ecoData, oukData);
+          if (s.ecoflow?.auto_ctrl) {
+            s.ecoflow.auto_ctrl.ac_chg_watts = cfg.ecoflowTurboWatts;
+            s.ecoflow.auto_ctrl.max_chg_soc = 100;
+            s.ecoflow.auto_ctrl.chg_pause_flag = 0;
+          }
+          if (s.oukitel) s.oukitel.ac_chg_limit = 100;
+          s.manual_override = {
+            mode: "scene_full",
+            watts: cfg.ecoflowTurboWatts,
+            pct: 100,
+            set_at: nowSec,
+            expires_at: nowSec + MANUAL_OVERRIDE_TTL_SEC,
+          };
+        },
+        fetchFn
+      );
+      const synced = await syncGroupDashboardSafely(cfg, state, ecoData, oukData, fetchFn);
+      return jsonResponse({
+        ok: true,
+        toast: `⚡ Полный заряд включён (${cfg.ecoflowTurboWatts} Вт + 100% на 2 ч)`,
+        data: await buildWebAppPayload(cfg, synced, ecoData, oukData, new Date()),
+      });
+    }
+    return jsonResponse({ ok: false, error: "Неизвестный сценарий" }, 400);
+  }
+
+  if (action === "save_appliance") {
+    const name = String(body?.name || "").trim().slice(0, 36);
+    const watts = Math.round(Number(body?.watts));
+    if (!name || !Number.isFinite(watts) || watts < 5 || watts > 3500) {
+      return jsonResponse({ ok: false, error: "Укажите название и мощность от 5 до 3500 Вт" }, 400);
+    }
+    const id = `app_${nowSec}_${Math.floor(Math.random() * 10000)}`;
+    const { state } = await updateState(
+      cfg,
+      (s) => {
+        const list = Array.isArray(s.custom_appliances) ? [...s.custom_appliances] : [];
+        if (list.length >= 20) list.shift();
+        list.push({ id, name, watts });
+        s.custom_appliances = list;
+      },
+      fetchFn
+    );
+    const { ecoData, oukData } = await pollStations(cfg, state, fetchFn, false);
+    applyStationSnapshotToState(state, ecoData, oukData);
+    return jsonResponse({
+      ok: true,
+      toast: `✅ Прибор «${name}» (${watts} Вт) сохранён`,
+      data: await buildWebAppPayload(cfg, state, ecoData, oukData, new Date()),
+    });
+  }
+
+  if (action === "delete_appliance") {
+    const id = String(body?.id || "").trim();
+    if (!id) return jsonResponse({ ok: false, error: "Не указан ID прибора" }, 400);
+    const { state } = await updateState(
+      cfg,
+      (s) => {
+        s.custom_appliances = (Array.isArray(s.custom_appliances) ? s.custom_appliances : []).filter(
+          (x) => String(x?.id) !== id
+        );
+      },
+      fetchFn
+    );
+    const { ecoData, oukData } = await pollStations(cfg, state, fetchFn, false);
+    applyStationSnapshotToState(state, ecoData, oukData);
+    return jsonResponse({
+      ok: true,
+      toast: "🗑 Прибор удалён из списка",
+      data: await buildWebAppPayload(cfg, state, ecoData, oukData, new Date()),
+    });
+  }
+
+  if (action === "set_toggle_setting") {
+    const key = String(body?.key || "").trim();
+    const enabled = Boolean(body?.enabled);
+    if (!["router_reserve_25", "morning_briefing_enabled", "soft_start_enabled"].includes(key)) {
+      return jsonResponse({ ok: false, error: "Неизвестная настройка" }, 400);
+    }
+    const { state } = await updateState(
+      cfg,
+      (s) => {
+        if (key === "router_reserve_25") {
+          s.ecoflow = s.ecoflow || {};
+          s.ecoflow.auto_ctrl = s.ecoflow.auto_ctrl || {};
+          s.ecoflow.auto_ctrl.router_reserve_25 = enabled;
+        } else {
+          s[key] = enabled;
+        }
+      },
+      fetchFn
+    );
+    const { ecoData, oukData } = await pollStations(cfg, state, fetchFn, false);
+    applyStationSnapshotToState(state, ecoData, oukData);
+    const toastMap = {
+      router_reserve_25: enabled ? "🛡 Резерв роутера (<25%): ВКЛ" : "🛡 Резерв роутера (<25%): ВЫКЛ",
+      morning_briefing_enabled: enabled ? "☀️ Утренний брифинг в 09:00: ВКЛ" : "☀️ Утренний брифинг: ВЫКЛ",
+      soft_start_enabled: enabled ? "⚡ Мягкий старт зарядки (10 мин): ВКЛ" : "⚡ Мягкий старт зарядки: ВЫКЛ",
+    };
+    return jsonResponse({
+      ok: true,
+      toast: toastMap[key],
+      data: await buildWebAppPayload(cfg, state, ecoData, oukData, new Date()),
     });
   }
 

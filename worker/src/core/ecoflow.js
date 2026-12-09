@@ -193,6 +193,9 @@ function emptyOfflineEco(apiOk) {
     ac_in_freq_hz: null,
     remain_minutes: null,
     temp_c: null,
+    cycles: null,
+    soh: null,
+    cell_delta_mv: null,
     api_ok: apiOk,
   };
 }
@@ -343,6 +346,14 @@ export function parseEcoFlowQuota(data, fallbackChgWatts = null) {
     ["bms_bmsStatus.temp", "bmsMaster.temp", "inv.outTemp", "mppt.outTemp", "pd.carTemp", "temp"],
     "temp"
   );
+  const cyclesRaw = pickNumeric(flat, ["bms_bmsStatus.cycles", "bmsMaster.cycles", "cycles"], "cycles");
+  const sohRaw = pickNumeric(flat, ["bms_bmsStatus.soh", "bmsMaster.soh", "soh"], "soh");
+  const minCellMv = pickNumeric(flat, ["bms_bmsStatus.minCellVol", "bmsMaster.minCellVol"], "minCellVol");
+  const maxCellMv = pickNumeric(flat, ["bms_bmsStatus.maxCellVol", "bmsMaster.maxCellVol"], "maxCellVol");
+  const cellDeltaMv =
+    minCellMv !== null && maxCellMv !== null && maxCellMv >= minCellMv && minCellMv > 1000
+      ? Math.round(maxCellMv - minCellMv)
+      : null;
 
   return {
     grid_status: gridStatus,
@@ -359,6 +370,9 @@ export function parseEcoFlowQuota(data, fallbackChgWatts = null) {
     ac_in_freq_hz: acInFreqHz,
     remain_minutes: remainMinutes,
     temp_c: tempVal !== null && tempVal >= -20 && tempVal <= 120 ? Math.round(tempVal) : null,
+    cycles: cyclesRaw !== null && cyclesRaw >= 0 ? Math.round(cyclesRaw) : null,
+    soh: sohRaw !== null && sohRaw >= 0 && sohRaw <= 100 ? Math.round(sohRaw) : null,
+    cell_delta_mv: cellDeltaMv,
     api_ok: true,
   };
 }

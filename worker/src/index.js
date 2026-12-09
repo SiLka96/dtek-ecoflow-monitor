@@ -1,6 +1,14 @@
 import { loadConfig } from "./core/config.js";
+import { loadState } from "./core/gist.js";
+import { fetchEcoFlowStatus } from "./core/ecoflow.js";
+import { fetchOukitelStatus } from "./core/oukitel.js";
 import { handleUpdate } from "./core/router.js";
 import { handleWebAppApi } from "./core/webapp_api.js";
+import {
+  buildIosWidgetPayload,
+  generateDtekIcs,
+  verifyCapabilityToken,
+} from "./core/webapp_extras.js";
 import { renderMiniAppHtml } from "./core/webapp_ui.js";
 
 function timingSafeEqualStr(a, b) {
@@ -28,6 +36,48 @@ export default {
           "Cache-Control": "no-store",
         },
       });
+    }
+
+    if (request.method === "GET" && pathname.startsWith("/calendar/") && pathname.endsWith(".ics")) {
+      const cfg = loadConfig(env);
+      const token = pathname.slice("/calendar/".length, -".ics".length);
+      if (!(await verifyCapabilityToken(cfg, "ics-calendar-v1", token))) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const state = await loadState(cfg);
+      return new Response(generateDtekIcs(state, new Date()), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/calendar; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+        },
+      });
+    }
+
+    if (request.method === "GET" && pathname.startsWith("/api/widget/")) {
+      const cfg = loadConfig(env);
+      const token = pathname.slice("/api/widget/".length).replace(/\/+$/, "");
+      if (!(await verifyCapabilityToken(cfg, "ios-widget-v1", token))) {
+        return new Response(JSON.stringify({ ok: false, error: "Forbidden" }), {
+          status: 403,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        });
+      }
+      const state = await loadState(cfg);
+      const [ecoData, oukData] = await Promise.all([
+        cfg.ecoflowActive ? fetchEcoFlowStatus(cfg, fetch, state) : Promise.resolve(null),
+        cfg.oukitelActive ? fetchOukitelStatus(cfg, state, fetch, false) : Promise.resolve(null),
+      ]);
+      return new Response(
+        JSON.stringify(buildIosWidgetPayload(cfg, state, ecoData, oukData, new Date())),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        }
+      );
     }
 
     if (pathname.startsWith("/api/webapp/")) {

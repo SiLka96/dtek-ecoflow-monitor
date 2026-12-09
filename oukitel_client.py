@@ -373,6 +373,8 @@ def parse_oukitel_telemetry(
         # Idle / high-SOC float within wattmeter deadzone: defer to sibling station or DTEK
         grid_status = "unknown"
 
+    bms_ver_f = _to_float(metrics.get("BMS_Version"))
+    ac_ver_f = _to_float(metrics.get("AC_Version"))
     remain_minutes = rem_chg if grid_status == "on" else (rem_dsg if grid_status == "off" else None)
 
     return {
@@ -387,6 +389,8 @@ def parse_oukitel_telemetry(
         "remain_minutes": remain_minutes,
         "ac_chg_limit": int(round(chg_lim_f)) if chg_lim_f is not None else None,
         "temp_c": int(round(temp_f)) if temp_f is not None else None,
+        "bms_version": int(round(bms_ver_f)) if bms_ver_f is not None else None,
+        "ac_version": int(round(ac_ver_f)) if ac_ver_f is not None else None,
         "telemetry_age_sec": telemetry_age_sec,
         "is_stale": is_stale,
         "api_ok": True,
@@ -407,6 +411,8 @@ def _offline_result(api_ok: bool, reused_token: bool = False, error: str | None 
         "remain_minutes": None,
         "ac_chg_limit": None,
         "temp_c": None,
+        "bms_version": None,
+        "ac_version": None,
         "telemetry_age_sec": None,
         "is_stale": False,
         "api_ok": api_ok,
@@ -933,6 +939,17 @@ def apply_oukitel_actions(
     if is_overheated and target_pct > 25:
         target_pct = 25
         reason = f"защита от перегрева {int(temp_c)}°C"
+
+    # Soft start: hold gentle 25% charging for the first 10 minutes after power restoration
+    if isinstance(state, dict) and state.get("soft_start_enabled", True) and target_pct > 25:
+        restored_ts = state.get("last_grid_restored_ts")
+        if restored_ts is not None:
+            try:
+                if 0.0 <= (cur_ts - float(restored_ts)) < 600.0:
+                    target_pct = 25
+                    reason = "мягкий старт 10 мин после подачи света"
+            except (TypeError, ValueError):
+                pass
 
     if current_lim == target_pct:
         return notes

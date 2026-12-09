@@ -211,6 +211,61 @@ export function renderMiniAppHtml() {
     .center-msg {
       text-align: center; padding: 36px 18px;
     }
+    .scenes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 12px; }
+    .scene-btn {
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
+      border-radius: 14px; padding: 11px 10px; font-size: 13px; font-weight: 700;
+      cursor: pointer; display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+      text-align: left;
+    }
+    .scene-btn small { font-size: 11px; font-weight: 500; color: var(--hint); }
+    .runway-box {
+      border-radius: 11px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; font-weight: 600;
+    }
+    .runway-box.ok { background: rgba(34,197,94,0.14); color: #16a34a; }
+    .runway-box.tight { background: rgba(245,158,11,0.16); color: #d97706; }
+    .runway-box.short { background: rgba(229,57,53,0.15); color: var(--danger); }
+    @media (prefers-color-scheme: dark) {
+      .runway-box.ok { color: #4ade80; }
+      .runway-box.tight { color: #fbbf24; }
+    }
+    .calc-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+    .calc-chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
+      border-radius: 11px; background: var(--chip-bg); border: 1px solid var(--border);
+      font-size: 13px; font-weight: 600; cursor: pointer; color: var(--text);
+    }
+    .calc-chip.sel { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+    .calc-del {
+      border: none; background: transparent; color: inherit; opacity: 0.7;
+      font-size: 14px; padding: 0 2px; cursor: pointer; line-height: 1;
+    }
+    .calc-form { display: grid; grid-template-columns: 1fr 84px auto; gap: 6px; margin-top: 8px; }
+    .inp {
+      width: 100%; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--chip-bg); color: var(--text); padding: 8px 10px; font-size: 13px;
+    }
+    .calc-res {
+      background: var(--chip-bg); border-radius: 12px; padding: 10px 12px; margin-top: 8px; font-size: 13px;
+    }
+    .bars-7d {
+      display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px;
+      align-items: end; height: 96px; padding-top: 10px;
+    }
+    .bar-col { display: flex; flex-direction: column; align-items: center; gap: 4px; height: 100%; justify-content: flex-end; }
+    .bar-val { font-size: 10px; color: var(--hint); font-weight: 600; }
+    .bar-stick {
+      width: 100%; max-width: 24px; border-radius: 6px 6px 3px 3px;
+      background: rgba(229,57,53,0.72); min-height: 4px;
+    }
+    .bar-stick.zero { background: rgba(34,197,94,0.45); }
+    .bar-lbl { font-size: 11px; color: var(--hint); font-weight: 600; }
+    .bar-lbl.today { color: var(--accent); }
+    .hist-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 0; border-top: 1px solid var(--border); font-size: 13px;
+    }
+    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -243,7 +298,18 @@ export function renderMiniAppHtml() {
       waking: false,
       busy: false,
       error: null,
+      selectedAppliances: new Set(),
     };
+
+    async function copyText(txt, okMsg) {
+      try {
+        await navigator.clipboard.writeText(txt);
+        haptic("notify", "success");
+        showToast(okMsg || "📋 Скопировано");
+      } catch {
+        window.prompt("Скопируйте текст:", txt);
+      }
+    }
 
     function haptic(type, style) {
       try {
@@ -451,18 +517,31 @@ export function renderMiniAppHtml() {
         (chips.length ? '<div class="badges">' + chips.join("") + "</div>" : "") +
         "</div>";
 
+      if (d.stations.ecoflow.controllable || d.stations.oukitel.controllable) {
+        html +=
+          '<div class="scenes">' +
+          '<button class="scene-btn" data-scene="leave_home"' + (state.busy ? " disabled" : "") + ">🏠 Ушли из дома<small>Выкл 220В и USB (роутер 12В вкл)</small></button>" +
+          '<button class="scene-btn" data-scene="full_charge"' + (state.busy ? " disabled" : "") + ">⚡ Полный заряд<small>800 Вт + 100% на обеих станциях</small></button>" +
+          "</div>";
+      }
+
       const ef = d.stations.ecoflow;
       if (ef.active) {
         const efTimerActive = ef.ac_timer_off_at && Number(ef.ac_timer_off_at) > d.server_ts;
         const efW = ef.slow_chg_watts ?? 500;
         const efSlider = Math.max(250, Math.min(800, Math.round(efW / 50) * 50));
         const volStr = ef.ac_in_vol_v ? Math.round(ef.ac_in_vol_v) + " В" + (ef.ac_in_freq_hz ? " · " + ef.ac_in_freq_hz + " Гц" : "") : ef.temp_c !== null ? ef.temp_c + "°C" : "—";
+        const efRwHtml =
+          ef.grid_status === "off" && ef.runway && ef.runway.verdict
+            ? '<div class="runway-box ' + esc(ef.runway.status) + '">' + esc(ef.runway.verdict) + "</div>"
+            : "";
         html +=
           '<div class="card">' +
           '<div class="st-head">' +
           '<div><div class="st-name">🔋 EcoFlow RIVER 2 Pro</div><div class="st-fresh">Живые данные · <span style="color:var(--accent)">🛡 12В роутер защищён</span></div></div>' +
           gridBadge(ef.grid_status) +
           "</div>" +
+          efRwHtml +
           '<div class="soc-row"><div class="soc-val">' + (ef.soc !== null ? ef.soc + "%" : "—") + '</div><div class="st-fresh">' + (ef.temp_c !== null ? "🌡 " + ef.temp_c + "°C" : "") + "</div></div>" +
           '<div class="soc-bar"><div class="soc-fill" style="width:' + (ef.soc ?? 0) + "%;background:" + socColor(ef.soc) + '"></div></div>' +
           '<div class="metrics">' +
@@ -494,12 +573,17 @@ export function renderMiniAppHtml() {
         const oukTimerActive = ouk.ac_timer_off_at && Number(ouk.ac_timer_off_at) > d.server_ts;
         const oukLim = ouk.ac_chg_limit ?? 60;
         const oukSlider = Math.max(0, Math.min(100, Math.round(oukLim / 5) * 5));
+        const oukRwHtml =
+          ouk.grid_status === "off" && ouk.runway && ouk.runway.verdict
+            ? '<div class="runway-box ' + esc(ouk.runway.status) + '">' + esc(ouk.runway.verdict) + "</div>"
+            : "";
         html +=
           '<div class="card">' +
           '<div class="st-head">' +
           '<div><div class="st-name">🔋 OUKITEL P1000 Plus</div><div class="st-fresh">' + esc(fmtAge(ouk.telemetry_age_sec)) + "</div></div>" +
           gridBadge(ouk.grid_status) +
           "</div>" +
+          oukRwHtml +
           '<div class="soc-row"><div class="soc-val">' + (ouk.soc !== null ? ouk.soc + "%" : "—") + '</div><div class="st-fresh">' + (ouk.temp_c !== null ? "🌡 " + ouk.temp_c + "°C" : "") + "</div></div>" +
           '<div class="soc-bar"><div class="soc-fill" style="width:' + (ouk.soc ?? 0) + "%;background:" + socColor(ouk.soc) + '"></div></div>' +
           '<div class="metrics">' +
@@ -530,6 +614,61 @@ export function renderMiniAppHtml() {
           "</div></div></div>";
       }
 
+      // Feature 4: Custom Appliance Runtime Calculator
+      const apps = Array.isArray(d.appliances) ? d.appliances : [];
+      let totalW = 0;
+      for (const a of apps) {
+        if (state.selectedAppliances.has(a.id)) totalW += Number(a.watts || 0);
+      }
+      let calcResHtml = "";
+      if (totalW > 0) {
+        const rows = [];
+        if (ef.active && ef.soc !== null) {
+          const efRes = d.settings.router_reserve_25 ? 25 : 20;
+          if (totalW > 800) {
+            rows.push("• <b>EcoFlow:</b> ⛔ Слишком мощно (&gt;800 Вт) — включай в OUKITEL");
+          } else {
+            const efWh = 768 * Math.max(0, (ef.soc - efRes) / 100) * 0.85;
+            const efMin = Math.max(1, Math.round((efWh / totalW) * 60));
+            rows.push("• <b>EcoFlow (" + ef.soc + "%):</b> хватит на <b>~" + fmtMin(efMin) + "</b>");
+          }
+        }
+        if (ouk.active && ouk.soc !== null) {
+          if (totalW > 1800) {
+            rows.push("• <b>OUKITEL:</b> ⛔ Превышает предел 1800 Вт");
+          } else {
+            const oukWh = 1024 * Math.max(0, (ouk.soc - 10) / 100) * 0.85;
+            const oukMin = Math.max(1, Math.round((oukWh / totalW) * 60));
+            rows.push("• <b>OUKITEL (" + ouk.soc + "%):</b> хватит на <b>~" + fmtMin(oukMin) + "</b>");
+          }
+        }
+        calcResHtml =
+          '<div class="calc-res"><div style="font-weight:700;margin-bottom:4px;">Выбрано: ' + totalW + " Вт</div>" + rows.join("<br>") + "</div>";
+      }
+      html +=
+        '<div class="card">' +
+        '<div class="st-name">🧮 Калькулятор моих приборов</div>' +
+        '<div class="ctrl-desc" style="margin-top:2px;">Добавь свои приборы — нажимай на них, чтобы увидеть прогноз работы от текущего заряда.</div>' +
+        (apps.length
+          ? '<div class="calc-chips">' +
+            apps
+              .map(
+                (a) =>
+                  '<div class="calc-chip' + (state.selectedAppliances.has(a.id) ? " sel" : "") + '" data-app-toggle="' + esc(a.id) + '">' +
+                  "<span>" + esc(a.name) + " · " + a.watts + " Вт</span>" +
+                  '<button class="calc-del" data-app-del="' + esc(a.id) + '" title="Удалить">×</button>' +
+                  "</div>"
+              )
+              .join("") +
+            "</div>"
+          : '<div class="ctrl-desc" style="margin-top:8px;">Пока пусто. Например: «Ноутбук · 65», «Холодильник · 120», «Фен · 1500».</div>') +
+        calcResHtml +
+        '<div class="calc-form">' +
+        '<input class="inp" id="inp-app-name" type="text" maxlength="36" placeholder="Название прибора" />' +
+        '<input class="inp" id="inp-app-watts" type="number" min="5" max="3500" placeholder="Вт" />' +
+        '<button class="btn" id="btn-add-app"' + (state.busy ? " disabled" : "") + ">+</button>" +
+        "</div></div>";
+
       return html;
     }
 
@@ -542,6 +681,46 @@ export function renderMiniAppHtml() {
         ? dt.schedule_tomorrow.map((s) => '<span class="slot-chip">' + esc(s.start) + " – " + esc(s.end) + "</span>").join("")
         : '<div class="ctrl-desc" style="margin-top:8px;">График на завтра ещё не опубликован ДТЭК.</div>';
 
+      const sw = dt.safe_windows || {};
+      const winChips = (sw.next_long_windows || [])
+        .map(
+          (w) =>
+            '<span class="slot-chip ok">' +
+            esc(w.label_day) + " " + esc(w.start_hhmm) + "–" + esc(w.end_hhmm) + " (" + fmtMin(w.duration_min) + ")" +
+            "</span>"
+        )
+        .join("");
+
+      const daily7 = (d.history && Array.isArray(d.history.daily_7d)) ? d.history.daily_7d : [];
+      const maxH = Math.max(4, ...daily7.map((x) => Number(x.hours || 0)));
+      const barsHtml = daily7
+        .map((x) => {
+          const pct = x.hours > 0 ? Math.max(10, Math.round((x.hours / maxH) * 100)) : 6;
+          return (
+            '<div class="bar-col">' +
+            '<div class="bar-val">' + (x.hours > 0 ? x.hours + "ч" : "0") + "</div>" +
+            '<div class="bar-stick' + (x.hours === 0 ? " zero" : "") + '" style="height:' + pct + '%"></div>' +
+            '<div class="bar-lbl' + (x.is_today ? " today" : "") + '">' + esc(x.label) + "</div>" +
+            "</div>"
+          );
+        })
+        .join("");
+
+      const outages = (d.history && Array.isArray(d.history.outages)) ? d.history.outages.slice(0, 7) : [];
+      const histRows = outages.length
+        ? outages
+            .map(
+              (o) =>
+                '<div class="hist-row">' +
+                '<div><b>' + esc(o.date.slice(5)) + "</b> · " + esc(o.start_hhmm) + "–" + esc(o.end_hhmm) + ' <span class="ctrl-desc">(' + fmtMin(o.duration_min) + ")</span></div>" +
+                '<span class="badge">' + esc(o.verdict || "") + "</span>" +
+                "</div>"
+            )
+            .join("")
+        : '<div class="ctrl-desc" style="margin-top:8px;">Новые отключения будут автоматически записываться сюда с оценкой точности ДТЭК.</div>';
+
+      const integ = d.integrations || {};
+
       return (
         '<div class="card">' +
         '<div class="st-name">⚡ ' + esc(dt.status_ru) + (dt.queue ? " · " + esc(dt.queue) : "") + "</div>" +
@@ -551,6 +730,11 @@ export function renderMiniAppHtml() {
         (dt.cooldown_rem_sec > 0 ? "⏳ Повтор через " + dt.cooldown_rem_sec + " сек" : "📅 Запросить свежий график с сайта ДТЭК") +
         "</button></div></div>" +
         '<div class="card">' +
+        '<div class="st-name">🧺 Окна со светом для стирки и быта</div>' +
+        '<div class="ctrl-desc" style="margin-top:6px;font-size:13px;color:var(--text);">' + esc(sw.advice_ru || "") + "</div>" +
+        (winChips ? '<div class="slot-chips">' + winChips + "</div>" : "") +
+        "</div>" +
+        '<div class="card">' +
         '<div class="st-head"><div class="st-name">Сегодня (' + esc(dt.date_today) + ')</div><span class="badge">' + dt.hours_today.toFixed(1) + " ч без света</span></div>" +
         buildTimeline(dt.schedule_today, d.kyiv_minutes_of_day) +
         '<div class="slot-chips">' + todayChips + "</div>" +
@@ -559,12 +743,24 @@ export function renderMiniAppHtml() {
         '<div class="st-head"><div class="st-name">Завтра' + (dt.date_tomorrow ? " (" + esc(dt.date_tomorrow) + ")" : "") + '</div>' + (dt.schedule_tomorrow.length ? '<span class="badge">' + dt.hours_tomorrow.toFixed(1) + " ч без света</span>" : "") + "</div>" +
         (dt.schedule_tomorrow.length ? buildTimeline(dt.schedule_tomorrow, null) + '<div class="slot-chips">' + tmrwChips + "</div>" : tmrwChips) +
         "</div>" +
+        (integ.calendar_https_url
+          ? '<div class="card">' +
+            '<div class="st-name">📆 Календарь iPhone / Google</div>' +
+            '<div class="ctrl-desc" style="margin-top:4px;">Отключения ДТЭК автоматически появятся прямо в родном календаре телефона и будут обновляться сами.</div>' +
+            '<div class="btn-row">' +
+            '<a class="btn" style="text-decoration:none;" href="' + esc(integ.calendar_webcal_url) + '" id="btn-open-cal">📆 В iPhone</a>' +
+            '<button class="btn secondary" id="btn-copy-ics">📋 Ссылка .ics</button>' +
+            "</div></div>"
+          : "") +
         '<div class="card">' +
-        '<div class="st-name" style="margin-bottom:8px;">📊 Фактические отключения</div>' +
-        '<div class="metrics" style="margin-bottom:0;">' +
+        '<div class="st-name" style="margin-bottom:4px;">📈 История за 7 дней и точность ДТЭК</div>' +
+        '<div class="metrics" style="margin-bottom:8px;margin-top:8px;">' +
         '<div class="metric"><div class="metric-k">Сегодня</div><div class="metric-v">' + d.stats.today_count + " откл. (" + fmtMin(d.stats.today_minutes) + ")</div></div>" +
         '<div class="metric"><div class="metric-k">Вчера</div><div class="metric-v">' + d.stats.yesterday_count + " откл. (" + fmtMin(d.stats.yesterday_minutes) + ")</div></div>" +
-        "</div></div>"
+        "</div>" +
+        '<div class="bars-7d">' + barsHtml + "</div>" +
+        '<div style="margin-top:8px;">' + histRows + "</div>" +
+        "</div>"
       );
     }
 
@@ -588,6 +784,18 @@ export function renderMiniAppHtml() {
         '<div><div class="ctrl-title">💸 Экономия (ночной тариф 23–06)</div><div class="ctrl-desc">Заряжает станции только ночью по дешёвому тарифу. Если заряд ниже 60% перед отключением или при аварии — дозарядит и днём.</div></div>' +
         '<button class="switch' + (s.economy_mode ? " on" : "") + '" id="sw-economy"' + (state.busy ? " disabled" : "") + "></button>" +
         "</div>" +
+        '<div class="row-ctrl">' +
+        '<div><div class="ctrl-title">🛡 Резерв Wi-Fi роутера (&lt;25%)</div><div class="ctrl-desc">Если EcoFlow садится до 25% — сам выключит розетки 220В, чтобы интернет на 12В проработал ещё 15–20 ч.</div></div>' +
+        '<button class="switch' + (s.router_reserve_25 ? " on" : "") + '" data-toggle="router_reserve_25:' + (s.router_reserve_25 ? "0" : "1") + '"' + (state.busy ? " disabled" : "") + "></button>" +
+        "</div>" +
+        '<div class="row-ctrl">' +
+        '<div><div class="ctrl-title">⚡ Мягкий старт зарядки (10 мин)</div><div class="ctrl-desc">Первые 10 минут после включения света держит минимальный ток (250 Вт / 25%), защищая станции от скачков.</div></div>' +
+        '<button class="switch' + (s.soft_start_enabled ? " on" : "") + '" data-toggle="soft_start_enabled:' + (s.soft_start_enabled ? "0" : "1") + '"' + (state.busy ? " disabled" : "") + "></button>" +
+        "</div>" +
+        '<div class="row-ctrl">' +
+        '<div><div class="ctrl-title">☀️ Утренний брифинг в 09:00</div><div class="ctrl-desc">В дни с отключениями утром присылает план на день и закрепляет его как главную сводку.</div></div>' +
+        '<button class="switch' + (s.morning_briefing_enabled ? " on" : "") + '" data-toggle="morning_briefing_enabled:' + (s.morning_briefing_enabled ? "0" : "1") + '"' + (state.busy ? " disabled" : "") + "></button>" +
+        "</div>" +
         "</div>" +
         '<div class="card">' +
         '<div class="st-name" style="margin-bottom:4px;">🌙 Ночное отключение розеток 220В</div>' +
@@ -610,7 +818,35 @@ export function renderMiniAppHtml() {
             '<button class="seg-btn' + (s.oukitel_wake_mode === "smart" ? " active" : "") + '" data-wake="smart"' + (state.busy ? " disabled" : "") + ">⚖️ Умный<br>20–30 мин</button>" +
             '<button class="seg-btn' + (s.oukitel_wake_mode === "rare" ? " active" : "") + '" data-wake="rare"' + (state.busy ? " disabled" : "") + ">🌙 Редкий<br>60 мин</button>" +
             "</div></div>"
-          : "")
+          : "") +
+        (d.integrations && d.integrations.scriptable_code
+          ? '<div class="card">' +
+            '<div class="st-name">📱 Виджет на рабочий стол iPhone</div>' +
+            '<div class="ctrl-desc" style="margin-top:4px;">1. Установи бесплатное приложение <b>Scriptable</b> из App Store.<br>2. Создай новый скрипт и вставь скопированный код.<br>3. Добавь виджет Scriptable на экран iPhone.</div>' +
+            '<div style="margin-top:10px;"><button class="btn full secondary" id="btn-copy-widget">📋 Скопировать готовый код виджета</button></div>' +
+            "</div>"
+          : "") +
+        '<div class="card">' +
+        '<div class="st-name" style="margin-bottom:8px;">❤️ Здоровье и прошивки станций</div>' +
+        '<div class="metrics" style="margin-bottom:0;">' +
+        (ef.active
+          ? '<div class="metric"><div class="metric-k">EcoFlow циклы / SOH</div><div class="metric-v">' +
+            (ef.health && ef.health.cycles !== null ? ef.health.cycles + " циклов" : "—") +
+            (ef.health && ef.health.soh !== null ? " · " + ef.health.soh + "%" : "") +
+            "</div></div>" +
+            '<div class="metric"><div class="metric-k">Баланс ячеек EcoFlow</div><div class="metric-v">' +
+            (ef.health && ef.health.cell_delta_mv !== null ? "Δ " + ef.health.cell_delta_mv + " мВ" : "норма") +
+            "</div></div>"
+          : "") +
+        (ouk.active
+          ? '<div class="metric"><div class="metric-k">OUKITEL BMS</div><div class="metric-v">' +
+            (ouk.health && ouk.health.bms_version !== null ? "v" + ouk.health.bms_version : "—") +
+            "</div></div>" +
+            '<div class="metric"><div class="metric-k">OUKITEL Инвертор</div><div class="metric-v">' +
+            (ouk.health && ouk.health.ac_version !== null ? "v" + ouk.health.ac_version : "—") +
+            "</div></div>"
+          : "") +
+        "</div></div>"
       );
     }
 
@@ -681,6 +917,69 @@ export function renderMiniAppHtml() {
       document.querySelectorAll("[data-wake]").forEach((btn) => {
         btn.onclick = () => runAction({ action: "set_oukitel_wake_mode", mode: btn.dataset.wake });
       });
+
+      document.querySelectorAll("[data-toggle]").forEach((btn) => {
+        btn.onclick = () => {
+          const [key, nextStr] = btn.dataset.toggle.split(":");
+          runAction({ action: "set_toggle_setting", key, enabled: nextStr === "1" });
+        };
+      });
+
+      document.querySelectorAll("[data-scene]").forEach((btn) => {
+        btn.onclick = async () => {
+          const scene = btn.dataset.scene;
+          const q =
+            scene === "leave_home"
+              ? "Выполнить сценарий «Ушли из дома»? Розетки 220В на обеих станциях и USB на OUKITEL выключатся (роутер 12В останется работать)."
+              : "Включить «Полный заряд» (800 Вт на EcoFlow + 100% на OUKITEL на 2 часа)?";
+          if (await confirmDialog(q)) runAction({ action: "run_scene", scene });
+        };
+      });
+
+      document.querySelectorAll("[data-app-toggle]").forEach((el) => {
+        el.onclick = (ev) => {
+          if (ev.target && ev.target.dataset && ev.target.dataset.appDel) return;
+          const id = el.dataset.appToggle;
+          if (state.selectedAppliances.has(id)) state.selectedAppliances.delete(id);
+          else state.selectedAppliances.add(id);
+          haptic("impact", "light");
+          render();
+        };
+      });
+
+      document.querySelectorAll("[data-app-del]").forEach((btn) => {
+        btn.onclick = (ev) => {
+          ev.stopPropagation();
+          const id = btn.dataset.appDel;
+          state.selectedAppliances.delete(id);
+          runAction({ action: "delete_appliance", id });
+        };
+      });
+
+      const addAppBtn = document.getElementById("btn-add-app");
+      if (addAppBtn) {
+        addAppBtn.onclick = () => {
+          const nameEl = document.getElementById("inp-app-name");
+          const wEl = document.getElementById("inp-app-watts");
+          const name = (nameEl?.value || "").trim();
+          const watts = Number(wEl?.value || 0);
+          if (!name || !Number.isFinite(watts) || watts < 5 || watts > 3500) {
+            showToast("⚠️ Введите название и мощность (5–3500 Вт)");
+            return;
+          }
+          runAction({ action: "save_appliance", name, watts });
+        };
+      }
+
+      const copyIcs = document.getElementById("btn-copy-ics");
+      if (copyIcs && state.data?.integrations?.calendar_https_url) {
+        copyIcs.onclick = () => copyText(state.data.integrations.calendar_https_url, "📋 Ссылка .ics скопирована");
+      }
+
+      const copyWidget = document.getElementById("btn-copy-widget");
+      if (copyWidget && state.data?.integrations?.scriptable_code) {
+        copyWidget.onclick = () => copyText(state.data.integrations.scriptable_code, "📋 Код для Scriptable скопирован");
+      }
     }
 
     function render() {

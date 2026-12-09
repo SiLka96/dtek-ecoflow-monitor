@@ -278,6 +278,16 @@ def parse_ecoflow_quota(
     else:
         remain_minutes = None
 
+    cycles_raw = _pick_numeric(flat, ["bms_bmsStatus.cycles", "bmsMaster.cycles", "cycles"], "cycles")
+    soh_raw = _pick_numeric(flat, ["bms_bmsStatus.soh", "bmsMaster.soh", "soh"], "soh")
+    min_cell_mv = _pick_numeric(flat, ["bms_bmsStatus.minCellVol", "bmsMaster.minCellVol"], "minCellVol")
+    max_cell_mv = _pick_numeric(flat, ["bms_bmsStatus.maxCellVol", "bmsMaster.maxCellVol"], "maxCellVol")
+    cell_delta_mv = (
+        int(round(max_cell_mv - min_cell_mv))
+        if (min_cell_mv is not None and max_cell_mv is not None and max_cell_mv >= min_cell_mv > 1000)
+        else None
+    )
+
     resolved_chg_watts = (
         int(round(slow_chg_raw))
         if slow_chg_raw is not None
@@ -299,6 +309,9 @@ def parse_ecoflow_quota(
         "ac_in_freq_hz": ac_in_freq_hz,
         "remain_minutes": remain_minutes,
         "temp_c": temp_c,
+        "cycles": int(round(cycles_raw)) if cycles_raw is not None and cycles_raw >= 0 else None,
+        "soh": int(round(soh_raw)) if soh_raw is not None and 0 <= soh_raw <= 100 else None,
+        "cell_delta_mv": cell_delta_mv,
         "api_ok": True,
     }
 
@@ -319,6 +332,9 @@ def _offline_ecoflow(api_ok: bool) -> dict[str, Any]:
         "ac_in_freq_hz": None,
         "remain_minutes": None,
         "temp_c": None,
+        "cycles": None,
+        "soh": None,
+        "cell_delta_mv": None,
         "api_ok": api_ok,
     }
 

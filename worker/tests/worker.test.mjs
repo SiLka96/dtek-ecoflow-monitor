@@ -36,6 +36,11 @@ import {
 import { handleUpdate } from "../src/core/router.js";
 import { clearMemberAuthCache, verifyTelegramInitData } from "../src/core/webapp_auth.js";
 import { handleWebAppApi } from "../src/core/webapp_api.js";
+import {
+  computeSafeLightWindows,
+  deriveCapabilityToken,
+  generateDtekIcs,
+} from "../src/core/webapp_extras.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CORE_DIR = path.resolve(__dirname, "../src/core");
@@ -2048,6 +2053,10 @@ test("Mini App HTML, initData HMAC verification, group auth, state/action API, a
       response: { json: { code: "0", data: [{ sn: "SN_R2P", online: 1 }] } },
     },
     {
+      match: (u, m) => u.includes("/iot-open/sign/device/list") && m === "GET",
+      response: { json: { code: "0", data: [{ sn: "SN_R2P", online: 1 }] } },
+    },
+    {
       match: (u, m) => u.includes("/iot-open/sign/device/quota/all") && m === "GET",
       response: { json: { code: "0", data: { "pd.soc": 88, "inv.inputWatts": 120, "pd.wattsOutSum": 20, "mppt.cfgAcEnabled": 1, "mppt.cfgChgWatts": 500 } } },
     },
@@ -2215,6 +2224,258 @@ test("Mini App HTML, initData HMAC verification, group auth, state/action API, a
   const visClear = formatDayVisualSchedule("📅", "Сегодня", "2026-12-11", [], 10, 0);
   assert.equal(visClear.length, 2);
   assert.match(visClear[1], /По графику весь день со светом/);
+});
+
+test("12 Smart Features: ICS calendar, iOS widget, safe light windows, scenes, appliances, and settings toggles", async () => {
+  clearMemberAuthCache();
+  const env = baseEnv({
+    ECOFLOW_ACCESS_KEY: "ak",
+    ECOFLOW_SECRET_KEY: "sk",
+    ECOFLOW_SN: "SN_R2P",
+    ECOFLOW_AUTO_CONTROL: "true",
+    OUKITEL_EMAIL: "a@b.c",
+    OUKITEL_PASSWORD: "pw",
+    OUKITEL_REGION: "eu",
+    OUKITEL_AUTO_CONTROL: "true",
+    WEBAPP_URL: "https://example.com/app",
+  });
+  const cfg = loadConfig(env);
+
+  let gistState = mergeDefaults({
+    effective_grid_status: "on",
+    dtek_cache: {
+      date_today: "2026-12-09",
+      date_tomorrow: "2026-12-10",
+      status: "on",
+      schedule_today: [{ start: "14:00", end: "18:00" }],
+      schedule_tomorrow: [{ start: "11:00", end: "15:00" }],
+    },
+    ecoflow: {
+      last_status: { grid_status: "on", soc: 88, ac_enabled: 1, watts_out: 45, cycles: 42, soh: 99, cell_delta_mv: 10 },
+      auto_ctrl: { router_reserve_25: true },
+    },
+    oukitel: {
+      token: "ouk_tok",
+      token_expires_at: Math.floor(Date.now() / 1000) + 3600,
+      last_status: { grid_status: "on", soc: 91, ac_enabled: 1, dc_enabled: 1, bms_version: 305, ac_version: 106 },
+    },
+  });
+
+  const ecoPutCalls = [];
+  const oukControlCalls = [];
+
+  const mockFetch = makeMockFetch([
+    {
+      match: (u, m) => u.includes("/gists/") && m === "GET",
+      response: () => ({ json: { files: { "state.json": { content: JSON.stringify(gistState) } } } }),
+    },
+    {
+      match: (u, m) => u.includes("/gists/") && m === "PATCH",
+      response: (_u, _m, b) => {
+        gistState = JSON.parse(b.files["state.json"].content);
+        return { json: { id: "gist123456" } };
+      },
+    },
+    {
+      match: (u) => u.includes("/getChatMember"),
+      response: { json: { ok: true, result: { status: "administrator" } } },
+    },
+    {
+      match: (u, m) => u.includes("/iot-open/sign/device/list") && m === "GET",
+      response: { json: { code: "0", data: [{ sn: "SN_R2P", online: 1 }] } },
+    },
+    {
+      match: (u, m) => u.includes("/iot-open/sign/device/quota/all") && m === "GET",
+      response: {
+        json: {
+          code: "0",
+          data: {
+            "pd.soc": 88,
+            "inv.acInVol": 225000,
+            "mppt.cfgAcEnabled": 1,
+            "bms_bmsStatus.cycles": 42,
+            "bms_bmsStatus.soh": 99,
+            "bms_bmsStatus.maxCellVol": 3340,
+            "bms_bmsStatus.minCellVol": 3330,
+          },
+        },
+      },
+    },
+    {
+      match: (u, m) => u.includes("/iot-open/sign/device/quota") && m === "PUT",
+      response: (_u, _m, b) => {
+        ecoPutCalls.push(b);
+        return { json: { code: "0" } };
+      },
+    },
+    {
+      match: (u) => u.includes("v2/binding/enduserapi/userDeviceList"),
+      response: { json: { code: 200, data: { list: [{ productKey: "p11uve", deviceKey: "dk1", onlineStatus: 1 }] } } },
+    },
+    {
+      match: (u) => u.includes("v2/binding/enduserapi/getDeviceBusinessAttributes"),
+      response: {
+        json: {
+          code: 200,
+          data: {
+            deviceData: {},
+            customizeTslInfo: [
+              { resourceCode: "battery_percentage", dataType: "INT", resourceValce: "91", createTime: Date.now() },
+              { resourceCode: "ac_switch", dataType: "BOOL", resourceValce: "true", createTime: Date.now() },
+              { resourceCode: "BMS_Version", dataType: "INT", resourceValce: "305", createTime: Date.now() },
+              { resourceCode: "AC_Version", dataType: "INT", resourceValce: "106", createTime: Date.now() },
+            ],
+          },
+        },
+      },
+    },
+    {
+      match: (u) => u.includes("v2/binding/enduserapi/batchControlDevice"),
+      response: (_u, _m, b) => {
+        oukControlCalls.push(JSON.parse(b.data));
+        return { json: { code: 200 } };
+      },
+    },
+    {
+      match: (u) => u.includes("/editMessageText") || u.includes("/setChatTitle"),
+      response: { json: { ok: true, result: true } },
+    },
+  ]);
+
+  // 1. Feature 8: ICS Calendar endpoint (403 bad token, 200 valid VCALENDAR)
+  const calToken = await deriveCapabilityToken(cfg, "ics-calendar-v1");
+  const badCal = await worker.fetch(new Request("https://example.com/calendar/badtoken.ics"), env, {});
+  assert.equal(badCal.status, 403);
+  const icsText = generateDtekIcs(gistState, new Date("2026-12-09T10:00:00Z"));
+  assert.match(icsText, /BEGIN:VCALENDAR/);
+  assert.match(icsText, /BEGIN:VEVENT/);
+  assert.match(icsText, /SUMMARY:🔴 Нет света \(ДТЭК/);
+
+  // 2. Feature 11: iOS Widget endpoint (403 bad token, 200 valid JSON with zero OUKITEL wakes)
+  const badWidget = await worker.fetch(new Request("https://example.com/api/widget/wrong"), env, {});
+  assert.equal(badWidget.status, 403);
+  const widgetToken = await deriveCapabilityToken(cfg, "ios-widget-v1");
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = mockFetch;
+  try {
+    const okCal = await worker.fetch(new Request(`https://example.com/calendar/${calToken}.ics`), env, {});
+    assert.equal(okCal.status, 200);
+    assert.match(await okCal.text(), /BEGIN:VCALENDAR/);
+
+    const okWidget = await worker.fetch(new Request(`https://example.com/api/widget/${widgetToken}`), env, {});
+    assert.equal(okWidget.status, 200);
+    const wJson = await okWidget.json();
+    assert.equal(wJson.grid, "on");
+    assert.equal(wJson.ecoflow_soc, 88);
+    assert.equal(wJson.oukitel_soc, 91);
+    assert.equal(oukControlCalls.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. Feature 9: Safe Light Windows for laundry/cooking
+  const winLong = computeSafeLightWindows(gistState.dtek_cache, new Date("2026-12-09T08:00:00Z")); // 10:00 Kyiv -> 4h until 14:00
+  assert.equal(winLong.current_window.active, true);
+  assert.match(winLong.advice_ru, /стирка \(2 ч\)/);
+  const winShort = computeSafeLightWindows(gistState.dtek_cache, new Date("2026-12-09T11:15:00Z")); // 13:15 Kyiv -> 45m until 14:00
+  assert.match(winShort.advice_ru, /не запускать/);
+
+  // 4. Signed Mini App actions: save_appliance, delete_appliance, set_toggle_setting, run_scene
+  const authDate = Math.floor(Date.now() / 1000);
+  const userJson = JSON.stringify({ id: 777001, first_name: "Slava" });
+  const pairs = [
+    ["auth_date", String(authDate)],
+    ["query_id", "AAE123"],
+    ["user", userJson],
+  ].sort(([a], [b]) => (a < b ? -1 : 1));
+  const dataCheckString = pairs.map(([k, v]) => `${k}=${v}`).join("\n");
+  const enc = new TextEncoder();
+  const secretKey = await crypto.subtle.importKey("raw", enc.encode("WebAppData"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const secretBytes = await crypto.subtle.sign("HMAC", secretKey, enc.encode(cfg.telegramBotToken));
+  const hashKey = await crypto.subtle.importKey("raw", secretBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const hashBytes = new Uint8Array(await crypto.subtle.sign("HMAC", hashKey, enc.encode(dataCheckString)));
+  const hashHex = Array.from(hashBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const validInit = new URLSearchParams([...pairs, ["hash", hashHex]]).toString();
+
+  const saveApp = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/action", {
+      method: "POST",
+      headers: { "X-Telegram-Init-Data": validInit, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "save_appliance", name: "Кофемашина", watts: 1200 }),
+    }),
+    cfg,
+    mockFetch
+  );
+  assert.equal(saveApp.status, 200);
+  const savedPayload = await saveApp.json();
+  const added = savedPayload.data.appliances.find((a) => a.name === "Кофемашина");
+  assert.ok(added);
+  assert.equal(added.watts, 1200);
+
+  const delApp = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/action", {
+      method: "POST",
+      headers: { "X-Telegram-Init-Data": validInit, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "delete_appliance", id: added.id }),
+    }),
+    cfg,
+    mockFetch
+  );
+  assert.equal(delApp.status, 200);
+  const afterDel = await delApp.json();
+  assert.equal(afterDel.data.appliances.some((a) => a.id === added.id), false);
+
+  for (const [key, val] of [
+    ["router_reserve_25", false],
+    ["morning_briefing_enabled", false],
+    ["soft_start_enabled", false],
+  ]) {
+    const tResp = await handleWebAppApi(
+      new Request("https://example.com/api/webapp/action", {
+        method: "POST",
+        headers: { "X-Telegram-Init-Data": validInit, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "set_toggle_setting", key, enabled: val }),
+      }),
+      cfg,
+      mockFetch
+    );
+    assert.equal(tResp.status, 200);
+  }
+  assert.equal(gistState.ecoflow.auto_ctrl.router_reserve_25, false);
+  assert.equal(gistState.morning_briefing_enabled, false);
+  assert.equal(gistState.soft_start_enabled, false);
+
+  // Scene: leave_home (turns off 220V on both stations, NEVER touches EcoFlow DC!)
+  ecoPutCalls.length = 0;
+  oukControlCalls.length = 0;
+  const leaveResp = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/action", {
+      method: "POST",
+      headers: { "X-Telegram-Init-Data": validInit, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "run_scene", scene: "leave_home" }),
+    }),
+    cfg,
+    mockFetch
+  );
+  assert.equal(leaveResp.status, 200);
+  assert.equal(ecoPutCalls.some((c) => c.params?.enabled === 0), true);
+  assert.equal(oukControlCalls.some((arr) => arr[0]?.ac_switch === false), true);
+
+  // Scene: full_charge (800W EcoFlow + 100% OUKITEL)
+  ecoPutCalls.length = 0;
+  oukControlCalls.length = 0;
+  const fullResp = await handleWebAppApi(
+    new Request("https://example.com/api/webapp/action", {
+      method: "POST",
+      headers: { "X-Telegram-Init-Data": validInit, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "run_scene", scene: "full_charge" }),
+    }),
+    cfg,
+    mockFetch
+  );
+  assert.equal(fullResp.status, 200);
+  assert.equal(ecoPutCalls.some((c) => c.params?.chgWatts === 800), true);
+  assert.equal(oukControlCalls.some((arr) => arr[0]?.ac_charging_limit === 100), true);
 });
 
 
