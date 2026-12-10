@@ -107,6 +107,7 @@ export async function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate =
     deriveCapabilityToken(cfg, "ios-widget-v1"),
   ]);
   const calHttpsUrl = icsToken ? `${baseOrigin}/calendar/${icsToken}.ics` : "";
+  const calRssUrl = icsToken ? `${baseOrigin}/calendar/rss/${icsToken}.xml` : "";
   const calWebcalUrl = calHttpsUrl ? calHttpsUrl.replace(/^https:\/\//i, "webcal://") : "";
   const calSubscribeUrl = icsToken ? `${baseOrigin}/calendar/subscribe/${icsToken}` : "";
   const outlookUrls = buildOutlookSubscriptionUrls(calHttpsUrl);
@@ -214,6 +215,7 @@ export async function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate =
     },
     integrations: {
       calendar_https_url: calHttpsUrl,
+      calendar_rss_url: calRssUrl,
       calendar_webcal_url: calWebcalUrl,
       calendar_subscribe_url: calSubscribeUrl,
       outlook_office_url: outlookUrls.office_url,

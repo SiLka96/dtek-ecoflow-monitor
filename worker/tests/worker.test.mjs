@@ -39,6 +39,7 @@ import { handleWebAppApi } from "../src/core/webapp_api.js";
 import {
   computeSafeLightWindows,
   deriveCapabilityToken,
+  generateDtekAtomFeed,
   generateDtekIcs,
 } from "../src/core/webapp_extras.js";
 
@@ -2364,6 +2365,14 @@ test("12 Smart Features: ICS calendar, iOS widget, safe light windows, scenes, a
   assert.match(icsText, /BEGIN:VCALENDAR/);
   assert.match(icsText, /BEGIN:VEVENT/);
   assert.match(icsText, /SUMMARY:🔴 Нет света \(ДТЭК/);
+
+  const badRss = await worker.fetch(new Request("https://example.com/calendar/rss/badtoken.xml"), env, {});
+  assert.equal(badRss.status, 403);
+  const atomXml = generateDtekAtomFeed(gistState, `https://example.com/calendar/rss/${calToken}.xml`, new Date("2026-12-09T10:00:00Z"));
+  assert.match(atomXml, /<feed xmlns="http:\/\/www\.w3\.org\/2005\/Atom">/);
+  assert.match(atomXml, /<id>DTEK-2026-12-09-1400-1800<\/id>/);
+  assert.match(atomXml, /<published>2026-12-09T12:00:00Z<\/published>/);
+  assert.match(atomXml, /<updated>2026-12-09T16:00:00Z<\/updated>/);
 
   // 2. Feature 11: iOS Widget endpoint (403 bad token, 200 valid JSON with zero OUKITEL wakes)
   const badWidget = await worker.fetch(new Request("https://example.com/api/widget/wrong"), env, {});

@@ -166,6 +166,77 @@ export function generateDtekIcs(state, nowDate = new Date()) {
   return lines.map(foldIcsLine).join("\r\n") + "\r\n";
 }
 
+/**
+ * Atom 1.0 feed for free-tier Microsoft 365 Power Automate ("RSS -> List all RSS feed items").
+ * Maps each outage slot to an <entry> where:
+ *   - id          -> deterministic slot ID (e.g. "DTEK-2026-12-10-1100-1800")
+ *   - title       -> event Subject ("🔴 Нет света (ДТЭК · 7 ч)")
+ *   - publishDate -> slot Start time in ISO-8601 UTC ("2026-12-10T09:00:00Z")
+ *   - updatedOn   -> slot End time in ISO-8601 UTC ("2026-12-10T16:00:00Z")
+ *   - summary     -> event Body description
+ */
+export function generateDtekAtomFeed(state, feedSelfUrl = "https://example.com/calendar/rss.xml", nowDate = new Date()) {
+  const escXml = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&apos;");
+  const toIsoUtc = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const dtek = state?.dtek_cache || null;
+  const queueLabel = dtek?.queue ? ` (${dtek.queue})` : "";
+  const nowIso = toIsoUtc(nowDate.getTime());
+  const entries = [];
+
+  if (dtek && typeof dtek === "object") {
+    const pToday = getKyivParts(nowDate);
+    const pTmrw = getKyivParts(new Date(nowDate.getTime() + 86400000));
+    const todayStr = dtek.date_today || `${pToday.year}-${pToday.month}-${pToday.day}`;
+    const tmrwStr = dtek.date_tomorrow || `${pTmrw.year}-${pTmrw.month}-${pTmrw.day}`;
+
+    for (const [dateStr, slots] of [
+      [todayStr, dtek.schedule_today || []],
+      [tmrwStr, dtek.schedule_tomorrow || []],
+    ]) {
+      for (const slot of Array.isArray(slots) ? slots : []) {
+        const sMs = parseKyivDateTimeUtcMs(dateStr, slot?.start);
+        let eMs = parseKyivDateTimeUtcMs(dateStr, slot?.end);
+        if (sMs === null || eMs === null) continue;
+        if (eMs <= sMs) eMs += 86400000;
+        const durMin = Math.max(1, Math.round((eMs - sMs) / 60000));
+        const slotId = `DTEK-${dateStr}-${String(slot.start).replace(":", "")}-${String(slot.end).replace(":", "")}`;
+        const title = `🔴 Нет света (ДТЭК · ${formatDurationMinutes(durMin)})`;
+        const summary = `Плановое отключение ДТЭК${queueLabel}: ${slot.start}–${slot.end} (${dateStr})`;
+        entries.push(
+          "  <entry>",
+          `    <id>${escXml(slotId)}</id>`,
+          `    <title>${escXml(title)}</title>`,
+          `    <link href="${escXml(feedSelfUrl)}#${escXml(slotId)}" />`,
+          `    <published>${toIsoUtc(sMs)}</published>`,
+          `    <updated>${toIsoUtc(eMs)}</updated>`,
+          `    <summary>${escXml(summary)}</summary>`,
+          '    <category term="DTEK-SYNC" />',
+          "  </entry>"
+        );
+      }
+    }
+  }
+
+  return [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<feed xmlns="http://www.w3.org/2005/Atom">',
+    "  <id>urn:odesa-power-monitor:dtek-schedule</id>",
+    `  <title>${escXml(`⚡ График света ДТЭК${queueLabel}`)}</title>`,
+    `  <updated>${nowIso}</updated>`,
+    `  <link rel="self" href="${escXml(feedSelfUrl)}" />`,
+    ...entries,
+    "</feed>",
+    "",
+  ].join("\n");
+}
+
 export function buildCalendarSubscribeHtml(calHttpsUrl, calWebcalUrl) {
   const escHtml = (s) =>
     String(s || "")

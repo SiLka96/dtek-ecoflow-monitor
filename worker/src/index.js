@@ -7,6 +7,7 @@ import { handleWebAppApi } from "./core/webapp_api.js";
 import {
   buildCalendarSubscribeHtml,
   buildIosWidgetPayload,
+  generateDtekAtomFeed,
   generateDtekIcs,
   verifyCapabilityToken,
 } from "./core/webapp_extras.js";
@@ -36,6 +37,27 @@ export default {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
         },
+      });
+    }
+
+    if ((request.method === "GET" || request.method === "HEAD") && pathname.startsWith("/calendar/rss/") && pathname.endsWith(".xml")) {
+      const cfg = loadConfig(env);
+      const token = pathname.slice("/calendar/rss/".length, -".xml".length);
+      if (!(await verifyCapabilityToken(cfg, "ics-calendar-v1", token))) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const headers = {
+        "Content-Type": "application/atom+xml; charset=utf-8",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Access-Control-Allow-Origin": "*",
+      };
+      if (request.method === "HEAD") {
+        return new Response(null, { status: 200, headers });
+      }
+      const state = await loadState(cfg);
+      return new Response(generateDtekAtomFeed(state, `${url.origin}${pathname}`, new Date()), {
+        status: 200,
+        headers,
       });
     }
 
