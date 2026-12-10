@@ -100,14 +100,11 @@ function foldIcsLine(line) {
   return parts.join("\r\n");
 }
 
-export function buildOutlookSubscriptionUrls(calHttpsUrl, calName = "⚡ График света ДТЭК") {
+export function buildOutlookSubscriptionUrls(calHttpsUrl) {
   if (!calHttpsUrl) return { office_url: "", live_url: "" };
-  const encUrl = encodeURIComponent(calHttpsUrl);
-  const encName = encodeURIComponent(calName);
-  const query = `?path=%2Fcalendar%2Faction%2Fcompose&rru=addsubscription&url=${encUrl}&name=${encName}`;
   return {
-    office_url: `https://outlook.office.com/owa/${query}`,
-    live_url: `https://outlook.live.com/owa/${query}`,
+    office_url: "https://outlook.office.com/calendar/addcalendar",
+    live_url: "https://outlook.live.com/calendar/addcalendar",
   };
 }
 

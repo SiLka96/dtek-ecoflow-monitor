@@ -2359,8 +2359,8 @@ test("12 Smart Features: ICS calendar, iOS widget, safe light windows, scenes, a
   assert.equal(okSub.status, 200);
   const subHtml = await okSub.text();
   assert.match(subHtml, /webcal:\/\/example\.com\/calendar\//);
-  assert.match(subHtml, /outlook\.office\.com\/owa\//);
-  assert.match(subHtml, /outlook\.live\.com\/owa\//);
+  assert.match(subHtml, /outlook\.office\.com\/calendar\/addcalendar/);
+  assert.match(subHtml, /outlook\.live\.com\/calendar\/addcalendar/);
   const icsText = generateDtekIcs(gistState, new Date("2026-12-09T10:00:00Z"));
   assert.match(icsText, /BEGIN:VCALENDAR/);
   assert.match(icsText, /BEGIN:VEVENT/);

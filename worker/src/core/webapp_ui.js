@@ -1022,12 +1022,22 @@ export function renderMiniAppHtml() {
 
       const openOutlookWork = document.getElementById("btn-open-outlook-work");
       if (openOutlookWork && state.data?.integrations?.outlook_office_url) {
-        openOutlookWork.onclick = () => openExternalLink(state.data.integrations.outlook_office_url);
+        openOutlookWork.onclick = () => {
+          if (state.data?.integrations?.calendar_https_url) {
+            copyText(state.data.integrations.calendar_https_url, "📋 Ссылка .ics скопирована — вставь в «Подписаться из Интернета»");
+          }
+          openExternalLink(state.data.integrations.outlook_office_url);
+        };
       }
 
       const openOutlookLive = document.getElementById("btn-open-outlook-live");
       if (openOutlookLive && state.data?.integrations?.outlook_live_url) {
-        openOutlookLive.onclick = () => openExternalLink(state.data.integrations.outlook_live_url);
+        openOutlookLive.onclick = () => {
+          if (state.data?.integrations?.calendar_https_url) {
+            copyText(state.data.integrations.calendar_https_url, "📋 Ссылка .ics скопирована — вставь в «Подписаться из Интернета»");
+          }
+          openExternalLink(state.data.integrations.outlook_live_url);
+        };
       }
 
       const openPa = document.getElementById("btn-open-pa");
