@@ -417,6 +417,18 @@ export function renderMiniAppHtml() {
       );
     }
 
+    function openExternalLink(url) {
+      if (!url) return;
+      haptic("impact", "light");
+      try {
+        if (tg && typeof tg.openLink === "function") {
+          tg.openLink(url, { try_instant_view: false });
+          return;
+        }
+      } catch (_) {}
+      window.open(url, "_blank", "noopener");
+    }
+
     async function apiFetch(path, opts = {}) {
       const initData = tg ? tg.initData || "" : "";
       const resp = await fetch(path, {
@@ -745,11 +757,15 @@ export function renderMiniAppHtml() {
         "</div>" +
         (integ.calendar_https_url
           ? '<div class="card">' +
-            '<div class="st-name">📆 Календарь iPhone / Google</div>' +
-            '<div class="ctrl-desc" style="margin-top:4px;">Отключения ДТЭК автоматически появятся прямо в родном календаре телефона и будут обновляться сами.</div>' +
+            '<div class="st-name">📆 Авто-календарь (iPhone / Outlook / Google)</div>' +
+            '<div class="ctrl-desc" style="margin-top:4px;">Живая подписка: отключения ДТЭК сами появляются и автоматически обновляются в календаре на телефоне и ПК.</div>' +
             '<div class="btn-row">' +
-            '<a class="btn" style="text-decoration:none;" href="' + esc(integ.calendar_webcal_url) + '" id="btn-open-cal">📆 В iPhone</a>' +
+            '<button class="btn" id="btn-open-cal">🍎 В iPhone</button>' +
             '<button class="btn secondary" id="btn-copy-ics">📋 Ссылка .ics</button>' +
+            "</div>" +
+            '<div class="btn-row" style="margin-top:8px;">' +
+            '<button class="btn secondary" id="btn-open-outlook-work">🏢 Outlook (раб.)</button>' +
+            '<button class="btn secondary" id="btn-open-outlook-live">📧 Outlook.com</button>' +
             "</div></div>"
           : "") +
         '<div class="card">' +
@@ -971,9 +987,24 @@ export function renderMiniAppHtml() {
         };
       }
 
+      const openCal = document.getElementById("btn-open-cal");
+      if (openCal && state.data?.integrations?.calendar_subscribe_url) {
+        openCal.onclick = () => openExternalLink(state.data.integrations.calendar_subscribe_url);
+      }
+
+      const openOutlookWork = document.getElementById("btn-open-outlook-work");
+      if (openOutlookWork && state.data?.integrations?.outlook_office_url) {
+        openOutlookWork.onclick = () => openExternalLink(state.data.integrations.outlook_office_url);
+      }
+
+      const openOutlookLive = document.getElementById("btn-open-outlook-live");
+      if (openOutlookLive && state.data?.integrations?.outlook_live_url) {
+        openOutlookLive.onclick = () => openExternalLink(state.data.integrations.outlook_live_url);
+      }
+
       const copyIcs = document.getElementById("btn-copy-ics");
       if (copyIcs && state.data?.integrations?.calendar_https_url) {
-        copyIcs.onclick = () => copyText(state.data.integrations.calendar_https_url, "📋 Ссылка .ics скопирована");
+        copyIcs.onclick = () => copyText(state.data.integrations.calendar_https_url, "📋 Ссылка подписки .ics скопирована");
       }
 
       const copyWidget = document.getElementById("btn-copy-widget");

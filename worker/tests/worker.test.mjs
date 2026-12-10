@@ -2200,12 +2200,12 @@ test("Mini App HTML, initData HMAC verification, group auth, state/action API, a
   assert.equal(dmRes.handled, "private_miniapp");
   assert.equal(dmMessages.at(-1).reply_markup.inline_keyboard[0][0].web_app.url, cfg.webappUrl);
 
-  // 8. Human-first text schedule cards parity with Python (no emoji grids or plug icons)
-  const visToday = formatDayVisualSchedule("📅", "Сегодня", "2026-12-09", [{ start: "14:00", end: "18:00" }], 21, 30);
+  // 8. Human-first text schedule cards parity with Python (no passed-slot clutter, no emoji grids or plug icons)
+  const visToday = formatDayVisualSchedule("📅", "Сегодня", "2026-12-09", [{ start: "14:00", end: "18:00" }], 21, 30, "11:00");
   assert.equal(visToday[0], "📅 <b>Сегодня, 9 декабря</b>");
-  assert.match(visToday[1], /Отключения \(всего <b>4 ч<\/b>\):/);
-  assert.match(visToday[1], /14:00–18:00/);
-  assert.match(visToday[1], /прошло/);
+  assert.match(visToday[1], /На сегодня отключений не планируется/);
+  assert.match(visToday[1], /завтра в <b>11:00<\/b>/);
+  assert.doesNotMatch(visToday[1], /14:00–18:00|прошло/);
   assert.doesNotMatch(visToday[1], /🟩|🔌/);
 
   const visTmrw = formatDayVisualSchedule(
@@ -2223,7 +2223,10 @@ test("Mini App HTML, initData HMAC verification, group auth, state/action API, a
 
   const visClear = formatDayVisualSchedule("📅", "Сегодня", "2026-12-11", [], 10, 0);
   assert.equal(visClear.length, 2);
-  assert.match(visClear[1], /По графику весь день со светом/);
+  assert.match(visClear[1], /На сегодня отключений не планируется/);
+
+  const visClearTmrw = formatDayVisualSchedule("🗓", "Завтра", "2026-12-12", [], null, 0);
+  assert.match(visClearTmrw[1], /По графику весь день со светом/);
 });
 
 test("12 Smart Features: ICS calendar, iOS widget, safe light windows, scenes, appliances, and settings toggles", async () => {
@@ -2342,10 +2345,21 @@ test("12 Smart Features: ICS calendar, iOS widget, safe light windows, scenes, a
     },
   ]);
 
-  // 1. Feature 8: ICS Calendar endpoint (403 bad token, 200 valid VCALENDAR)
+  // 1. Feature 8: ICS Calendar + Safari/Outlook subscription page (403 bad token, HEAD + GET 200)
   const calToken = await deriveCapabilityToken(cfg, "ics-calendar-v1");
   const badCal = await worker.fetch(new Request("https://example.com/calendar/badtoken.ics"), env, {});
   assert.equal(badCal.status, 403);
+  const badSub = await worker.fetch(new Request("https://example.com/calendar/subscribe/badtoken"), env, {});
+  assert.equal(badSub.status, 403);
+  const headCal = await worker.fetch(new Request(`https://example.com/calendar/${calToken}.ics`, { method: "HEAD" }), env, {});
+  assert.equal(headCal.status, 200);
+  assert.match(headCal.headers.get("content-disposition") || "", /dtek-schedule\.ics/);
+  const okSub = await worker.fetch(new Request(`https://example.com/calendar/subscribe/${calToken}`), env, {});
+  assert.equal(okSub.status, 200);
+  const subHtml = await okSub.text();
+  assert.match(subHtml, /webcal:\/\/example\.com\/calendar\//);
+  assert.match(subHtml, /outlook\.office\.com\/owa\//);
+  assert.match(subHtml, /outlook\.live\.com\/owa\//);
   const icsText = generateDtekIcs(gistState, new Date("2026-12-09T10:00:00Z"));
   assert.match(icsText, /BEGIN:VCALENDAR/);
   assert.match(icsText, /BEGIN:VEVENT/);

@@ -5,6 +5,7 @@ import { fetchOukitelStatus } from "./core/oukitel.js";
 import { handleUpdate } from "./core/router.js";
 import { handleWebAppApi } from "./core/webapp_api.js";
 import {
+  buildCalendarSubscribeHtml,
   buildIosWidgetPayload,
   generateDtekIcs,
   verifyCapabilityToken,
@@ -38,19 +39,42 @@ export default {
       });
     }
 
-    if (request.method === "GET" && pathname.startsWith("/calendar/") && pathname.endsWith(".ics")) {
+    if (request.method === "GET" && pathname.startsWith("/calendar/subscribe/")) {
+      const cfg = loadConfig(env);
+      const token = pathname.slice("/calendar/subscribe/".length).replace(/\/+$/, "");
+      if (!(await verifyCapabilityToken(cfg, "ics-calendar-v1", token))) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const calHttpsUrl = `${url.origin}/calendar/${token}.ics`;
+      const calWebcalUrl = calHttpsUrl.replace(/^https?:\/\//i, "webcal://");
+      return new Response(buildCalendarSubscribeHtml(calHttpsUrl, calWebcalUrl), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    if ((request.method === "GET" || request.method === "HEAD") && pathname.startsWith("/calendar/") && pathname.endsWith(".ics")) {
       const cfg = loadConfig(env);
       const token = pathname.slice("/calendar/".length, -".ics".length);
       if (!(await verifyCapabilityToken(cfg, "ics-calendar-v1", token))) {
         return new Response("Forbidden", { status: 403 });
       }
+      const headers = {
+        "Content-Type": "text/calendar; charset=utf-8",
+        "Content-Disposition": 'attachment; filename="dtek-schedule.ics"',
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Access-Control-Allow-Origin": "*",
+      };
+      if (request.method === "HEAD") {
+        return new Response(null, { status: 200, headers });
+      }
       const state = await loadState(cfg);
       return new Response(generateDtekIcs(state, new Date()), {
         status: 200,
-        headers: {
-          "Content-Type": "text/calendar; charset=utf-8",
-          "Cache-Control": "public, max-age=300",
-        },
+        headers,
       });
     }
 

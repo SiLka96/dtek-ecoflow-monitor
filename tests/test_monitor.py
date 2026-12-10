@@ -1239,7 +1239,7 @@ class TestMonitor(unittest.TestCase):
         kb_alert = build_alert_miniapp_keyboard(cfg_app)
         self.assertEqual(kb_alert["inline_keyboard"][0][0]["url"], "https://t.me/odesa_light_monitor_bot?startapp=panel")
 
-        # Human-first schedule cards: natural Russian dates, durations, passed/active status, no emoji grids or plug icons
+        # Human-first schedule cards: natural Russian dates, durations, no passed-slot clutter, no emoji grids or plug icons
         vis_today = format_day_visual_schedule(
             "📅",
             "Сегодня",
@@ -1247,13 +1247,27 @@ class TestMonitor(unittest.TestCase):
             [{"start": "14:00", "end": "18:00"}],
             now_hour=21,
             now_minute=30,
+            next_tomorrow_start="11:00",
         )
         self.assertEqual(vis_today[0], "📅 <b>Сегодня, 9 декабря</b>")
-        self.assertIn("Отключения (всего <b>4 ч</b>):", vis_today[1])
-        self.assertIn("14:00–18:00", vis_today[1])
-        self.assertIn("прошло", vis_today[1])
+        self.assertIn("На сегодня отключений не планируется", vis_today[1])
+        self.assertIn("завтра в <b>11:00</b>", vis_today[1])
+        self.assertNotIn("14:00–18:00", vis_today[1])
+        self.assertNotIn("прошло", vis_today[1])
         self.assertNotIn("🟩", vis_today[1])
         self.assertNotIn("🔌", vis_today[1])
+
+        vis_partial = format_day_visual_schedule(
+            "📅",
+            "Сегодня",
+            "2026-12-09",
+            [{"start": "08:00", "end": "10:00"}, {"start": "18:00", "end": "22:00"}],
+            now_hour=14,
+            now_minute=0,
+        )
+        self.assertIn("До конца дня (ещё <b>4 ч</b>):", vis_partial[1])
+        self.assertIn("18:00–22:00", vis_partial[1])
+        self.assertNotIn("08:00–10:00", vis_partial[1])
 
         vis_now = format_day_visual_schedule(
             "📅",
@@ -1279,7 +1293,10 @@ class TestMonitor(unittest.TestCase):
 
         vis_clear = format_day_visual_schedule("📅", "Сегодня", "2026-12-11", [], now_hour=10)
         self.assertEqual(len(vis_clear), 2)
-        self.assertIn("По графику весь день со светом", vis_clear[1])
+        self.assertIn("На сегодня отключений не планируется", vis_clear[1])
+
+        vis_clear_tmrw = format_day_visual_schedule("🗓", "Завтра", "2026-12-12", [], now_hour=None)
+        self.assertIn("По графику весь день со светом", vis_clear_tmrw[1])
 
         # 25-min old telemetry is NOT stale (<40 min) and does not wake under 30-min normal budget
         age25_ms = str(int((now_sec - 1500) * 1000))
@@ -1590,7 +1607,20 @@ class TestMonitor(unittest.TestCase):
         self.assertIn("11:00–18:00", msg_chg)
 
         self.assertIn("Свет пропал", build_grid_off_message(dtek_sample, eco_sample, ouk=ouk_sample))
-        self.assertIn("Свет появился", build_grid_on_message(125, dtek_sample, eco_sample, ouk=ouk_sample))
+        grid_on_evening = build_grid_on_message(
+            125,
+            dtek_sample,
+            eco_sample,
+            ouk=ouk_sample,
+            now_kyiv=datetime(2026, 12, 10, 22, 5, tzinfo=KYIV_TZ),
+        )
+        self.assertIn("Свет появился", grid_on_evening)
+        self.assertIn("На сегодня отключений не планируется", grid_on_evening)
+        self.assertIn("На завтра — в <b>14:00</b>", grid_on_evening)
+        self.assertNotIn("11:00–18:00", grid_on_evening)
+
+        cd_tmrw = format_dtek_countdown(dtek_sample, datetime(2026, 12, 10, 22, 5, tzinfo=KYIV_TZ))
+        self.assertIn("завтра в 14:00", cd_tmrw)
         self.assertIn("График на завтра", build_tomorrow_schedule_message(dtek_sample))
         self.assertIn("перенесено", build_outage_rescheduled_message(
             {"start": "10:00", "end": "14:00"}, {"start": "11:00", "end": "18:00"}, dtek_sample, eco_sample, ouk=ouk_sample

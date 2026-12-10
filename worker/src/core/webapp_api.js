@@ -32,6 +32,7 @@ import {
 import { authenticateWebAppRequest } from "./webapp_auth.js";
 import {
   build7DayChart,
+  buildOutlookSubscriptionUrls,
   buildScriptableCode,
   computeSafeLightWindows,
   deriveCapabilityToken,
@@ -107,6 +108,8 @@ export async function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate =
   ]);
   const calHttpsUrl = icsToken ? `${baseOrigin}/calendar/${icsToken}.ics` : "";
   const calWebcalUrl = calHttpsUrl ? calHttpsUrl.replace(/^https:\/\//i, "webcal://") : "";
+  const calSubscribeUrl = icsToken ? `${baseOrigin}/calendar/subscribe/${icsToken}` : "";
+  const outlookUrls = buildOutlookSubscriptionUrls(calHttpsUrl);
   const widgetUrl = widgetToken ? `${baseOrigin}/api/widget/${widgetToken}` : "";
 
   return {
@@ -212,6 +215,9 @@ export async function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate =
     integrations: {
       calendar_https_url: calHttpsUrl,
       calendar_webcal_url: calWebcalUrl,
+      calendar_subscribe_url: calSubscribeUrl,
+      outlook_office_url: outlookUrls.office_url,
+      outlook_live_url: outlookUrls.live_url,
       widget_url: widgetUrl,
       scriptable_code: widgetUrl ? buildScriptableCode(widgetUrl) : "",
     },

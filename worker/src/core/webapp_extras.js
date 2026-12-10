@@ -76,6 +76,41 @@ function formatIcsUtcStamp(epochMs) {
   );
 }
 
+function foldIcsLine(line) {
+  const enc = new TextEncoder();
+  const str = String(line || "");
+  if (enc.encode(str).length <= 75) return str;
+  const parts = [];
+  let cur = "";
+  let curBytes = 0;
+  let limit = 75;
+  for (const ch of str) {
+    const chLen = enc.encode(ch).length;
+    if (curBytes + chLen > limit && cur.length > 0) {
+      parts.push(cur);
+      cur = " " + ch;
+      curBytes = 1 + chLen;
+      limit = 75;
+    } else {
+      cur += ch;
+      curBytes += chLen;
+    }
+  }
+  if (cur) parts.push(cur);
+  return parts.join("\r\n");
+}
+
+export function buildOutlookSubscriptionUrls(calHttpsUrl, calName = "⚡ График света ДТЭК") {
+  if (!calHttpsUrl) return { office_url: "", live_url: "" };
+  const encUrl = encodeURIComponent(calHttpsUrl);
+  const encName = encodeURIComponent(calName);
+  const query = `?path=%2Fcalendar%2Faction%2Fcompose&rru=addsubscription&url=${encUrl}&name=${encName}`;
+  return {
+    office_url: `https://outlook.office.com/owa/${query}`,
+    live_url: `https://outlook.live.com/owa/${query}`,
+  };
+}
+
 export function generateDtekIcs(state, nowDate = new Date()) {
   const dtek = state?.dtek_cache || null;
   const dtStamp = formatIcsUtcStamp(nowDate.getTime());
@@ -87,6 +122,7 @@ export function generateDtekIcs(state, nowDate = new Date()) {
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     `X-WR-CALNAME:⚡ График света ДТЭК${queueLabel}`,
+    "X-WR-TIMEZONE:Europe/Kyiv",
     "X-PUBLISHED-TTL:PT15M",
     "REFRESH-INTERVAL;VALUE=DURATION:PT15M",
   ];
@@ -112,6 +148,9 @@ export function generateDtekIcs(state, nowDate = new Date()) {
           "BEGIN:VEVENT",
           `UID:${uid}`,
           `DTSTAMP:${dtStamp}`,
+          `LAST-MODIFIED:${dtStamp}`,
+          "SEQUENCE:0",
+          "STATUS:CONFIRMED",
           `DTSTART:${formatIcsUtcStamp(sMs)}`,
           `DTEND:${formatIcsUtcStamp(eMs)}`,
           `SUMMARY:🔴 Нет света (ДТЭК · ${formatDurationMinutes(durMin)})`,
@@ -124,7 +163,79 @@ export function generateDtekIcs(state, nowDate = new Date()) {
   }
 
   lines.push("END:VCALENDAR");
-  return lines.join("\r\n") + "\r\n";
+  return lines.map(foldIcsLine).join("\r\n") + "\r\n";
+}
+
+export function buildCalendarSubscribeHtml(calHttpsUrl, calWebcalUrl) {
+  const escHtml = (s) =>
+    String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  const outlook = buildOutlookSubscriptionUrls(calHttpsUrl);
+  return `<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>Подписка на график ДТЭК</title>
+  <style>
+    body { margin:0; padding:20px 16px 36px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f1117; color:#f1f5f9; }
+    .wrap { max-width:440px; margin:0 auto; }
+    .card { background:#181c25; border:1px solid rgba(255,255,255,0.08); border-radius:16px; padding:18px; margin-bottom:14px; }
+    h1 { font-size:19px; margin:0 0 8px; }
+    p { font-size:13.5px; line-height:1.45; color:#94a3b8; margin:0 0 14px; }
+    .btn { display:block; width:100%; box-sizing:border-box; text-align:center; text-decoration:none; font-weight:600; font-size:14.5px; padding:13px 16px; border-radius:12px; border:none; cursor:pointer; margin-bottom:10px; background:#3b82f6; color:#fff; }
+    .btn.sec { background:#242a38; color:#e2e8f0; border:1px solid rgba(255,255,255,0.08); }
+    .steps { font-size:13px; line-height:1.5; color:#cbd5e1; margin-top:8px; }
+    .toast { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); background:#22c55e; color:#08120c; font-weight:600; padding:9px 16px; border-radius:999px; font-size:13px; display:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>🍎 Календарь iPhone (автообновление)</h1>
+      <p>Нажми кнопку ниже — iOS предложит <b>«Подписаться»</b> на живой календарь. График ДТЭК будет обновляться автоматически без ручной установки файлов.</p>
+      <a class="btn" id="webcal-link" href="${escHtml(calWebcalUrl)}">📆 Подписаться в Календаре iPhone</a>
+      <button class="btn sec" id="copy-btn" type="button">📋 Скопировать ссылку подписки</button>
+      <div class="steps">
+        <b>Если окно не открылось само:</b><br/>
+        1. Нажми в правом нижнем углу иконку <b>Safari (компас)</b> или скопируй ссылку выше.<br/>
+        2. В приложении <b>Календарь</b> внизу нажми <b>Календари → Добавить календарь → Добавить подписной календарь</b> и вставь ссылку.
+      </div>
+    </div>
+    <div class="card">
+      <h1>📧 Календарь Microsoft Outlook</h1>
+      <p>Живая подписка для рабочего или личного Outlook (синхронизируется на ПК и телефоне автоматически):</p>
+      <a class="btn sec" href="${escHtml(outlook.office_url)}" target="_blank" rel="noopener">🏢 Outlook (рабочий Microsoft 365)</a>
+      <a class="btn sec" href="${escHtml(outlook.live_url)}" target="_blank" rel="noopener">📧 Outlook.com (личный)</a>
+      <div class="steps">Для классического Outlook на ПК: <b>Календарь → Добавить календарь → Из Интернета</b> → вставь скопированную ссылку.</div>
+    </div>
+  </div>
+  <div class="toast" id="toast">✅ Ссылка скопирована</div>
+  <script>
+    const webcalUrl = ${JSON.stringify(calWebcalUrl)};
+    const httpsUrl = ${JSON.stringify(calHttpsUrl)};
+    setTimeout(() => { try { window.location.href = webcalUrl; } catch (_) {} }, 250);
+    document.getElementById("copy-btn").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(httpsUrl);
+      } catch (_) {
+        const ta = document.createElement("textarea");
+        ta.value = httpsUrl;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      const t = document.getElementById("toast");
+      t.style.display = "block";
+      setTimeout(() => { t.style.display = "none"; }, 2200);
+    };
+  </script>
+</body>
+</html>`;
 }
 
 function slotToMin(hhmm) {

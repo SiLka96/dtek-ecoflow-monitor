@@ -428,29 +428,68 @@ function slotHhmmToMin(hhmm) {
   return Math.max(0, Math.min(1440, h * 60 + m));
 }
 
-export function formatDayVisualSchedule(icon, dayTitle, dateStr, slots, nowHour = null, nowMinute = 0) {
+export function formatDayVisualSchedule(
+  icon,
+  dayTitle,
+  dateStr,
+  slots,
+  nowHour = null,
+  nowMinute = 0,
+  nextTomorrowStart = null
+) {
   const slotList = Array.isArray(slots) ? slots : [];
   const humanDate = formatHumanDate(dateStr);
   const headerLine = `${icon} <b>${dayTitle}${humanDate}</b>`;
+  const curMin = nowHour !== null && nowHour !== undefined ? nowHour * 60 + Number(nowMinute || 0) : null;
+
   if (slotList.length === 0) {
+    if (curMin !== null && nextTomorrowStart) {
+      return [
+        headerLine,
+        `<blockquote>✨ На сегодня отключений не планируется\nСледующее — завтра в <b>${nextTomorrowStart}</b></blockquote>`,
+      ];
+    }
+    if (curMin !== null) {
+      return [headerLine, "<blockquote>✨ На сегодня отключений не планируется</blockquote>"];
+    }
     return [headerLine, "<blockquote>✨ По графику весь день со светом</blockquote>"];
   }
 
-  const totalOffMin = calculateMinutesOff(slotList);
-  const totalStr = formatDurationMinutes(totalOffMin);
-  const curMin = nowHour !== null && nowHour !== undefined ? nowHour * 60 + Number(nowMinute || 0) : null;
-
-  const cardLines = [`Отключения (всего <b>${totalStr}</b>):`];
+  const activeOrFuture = [];
   for (const s of slotList) {
+    const em = slotHhmmToMin(s?.end || "");
+    if (curMin !== null && em !== null && curMin >= em) {
+      continue;
+    }
+    activeOrFuture.push(s);
+  }
+
+  if (curMin !== null && activeOrFuture.length === 0) {
+    if (nextTomorrowStart) {
+      return [
+        headerLine,
+        `<blockquote>✨ На сегодня отключений не планируется\nСледующее — завтра в <b>${nextTomorrowStart}</b></blockquote>`,
+      ];
+    }
+    return [headerLine, "<blockquote>✨ На сегодня отключений не планируется</blockquote>"];
+  }
+
+  const renderList = curMin !== null ? activeOrFuture : slotList;
+  const remOffMin = calculateMinutesOff(renderList);
+  const remStr = formatDurationMinutes(remOffMin);
+  const hadPassed = renderList.length < slotList.length;
+  const titlePrefix = hadPassed
+    ? `До конца дня (ещё <b>${remStr}</b>):`
+    : `Отключения (всего <b>${remStr}</b>):`;
+
+  const cardLines = [titlePrefix];
+  for (const s of renderList) {
     const st = s?.start || "";
     const en = s?.end || "";
     const sm = slotHhmmToMin(st);
     const em = slotHhmmToMin(en);
     const durStr = sm !== null && em !== null && em > sm ? formatDurationMinutes(Math.max(1, em - sm)) : "";
-    if (curMin !== null && em !== null && curMin >= em) {
-      const tail = durStr ? ` · <i>${durStr} (прошло)</i>` : " · <i>прошло</i>";
-      cardLines.push(`• ✓ ${st}–${en}${tail}`);
-    } else if (curMin !== null && sm !== null && em !== null && sm <= curMin && curMin < em) {
+    if (curMin !== null && sm !== null && em !== null && sm <= curMin && curMin < em) {
       const tail = durStr ? ` · <i>${durStr} (сейчас)</i>` : " · <i>сейчас</i>";
       cardLines.push(`• 🔴 <b>${st}–${en}</b>${tail}`);
     } else {
@@ -509,12 +548,13 @@ export function formatDtekBlock(dtek, includeSchedule = true, nowDate = new Date
 
   if (includeSchedule) {
     const todaySlots = dtek.schedule_today || [];
+    const tomorrowSlots = Array.isArray(dtek.schedule_tomorrow) ? dtek.schedule_tomorrow : [];
+    const nextTmrwStart = tomorrowSlots.length > 0 ? tomorrowSlots[0]?.start || null : null;
     lines.push(
       "",
-      ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, hourNum, minNum)
+      ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, hourNum, minNum, nextTmrwStart)
     );
-    const tomorrowSlots = dtek.schedule_tomorrow;
-    if (Array.isArray(tomorrowSlots) && tomorrowSlots.length > 0) {
+    if (tomorrowSlots.length > 0) {
       lines.push(
         "",
         ...formatDayVisualSchedule("🗓", "Завтра", dtek.date_tomorrow, tomorrowSlots, null, 0)
@@ -684,6 +724,7 @@ export function formatDtekCountdown(dtek, nowDate = new Date()) {
     [todayStr, "schedule_today"],
     [tmrwStr, "schedule_tomorrow"],
   ]) {
+    const isTmrw = dStr === tmrwStr;
     for (const slot of dtek[key] || []) {
       const sMs = parseKyivSlotEpochMs(dStr, slot.start);
       let eMs = parseKyivSlotEpochMs(dStr, slot.end);
@@ -694,13 +735,14 @@ export function formatDtekCountdown(dtek, nowDate = new Date()) {
         return `⏳ <b>Включение по графику:</b> через ~${formatDurationMinutes(rem)} (в ${slot.end})`;
       }
       if (sMs > nowMs && (!nextStart || sMs < nextStart.ms)) {
-        nextStart = { ms: sMs, start: slot.start };
+        nextStart = { ms: sMs, start: slot.start, isTmrw };
       }
     }
   }
   if (nextStart) {
     const rem = Math.max(1, Math.round((nextStart.ms - nowMs) / 60000));
-    return `⏳ <b>До отключения по графику:</b> ${formatDurationMinutes(rem)} (в ${nextStart.start})`;
+    const whenLbl = nextStart.isTmrw ? `завтра в ${nextStart.start}` : `в ${nextStart.start}`;
+    return `⏳ <b>До отключения по графику:</b> ${formatDurationMinutes(rem)} (${whenLbl})`;
   }
   return "";
 }
