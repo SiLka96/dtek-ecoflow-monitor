@@ -2368,6 +2368,18 @@ test("12 Smart Features: ICS calendar, iOS widget, safe light windows, scenes, a
 
   const badRss = await worker.fetch(new Request("https://example.com/calendar/rss/badtoken.xml"), env, {});
   assert.equal(badRss.status, 403);
+  const badZip = await worker.fetch(new Request("https://example.com/calendar/powerautomate/badtoken.zip"), env, {});
+  assert.equal(badZip.status, 403);
+  const okZip = await worker.fetch(new Request(`https://example.com/calendar/powerautomate/${calToken}.zip`), env, {});
+  assert.equal(okZip.status, 200);
+  assert.equal(okZip.headers.get("content-type"), "application/zip");
+  const zipBuf = new Uint8Array(await okZip.arrayBuffer());
+  assert.equal(zipBuf[0], 0x50); // 'P'
+  assert.equal(zipBuf[1], 0x4b); // 'K'
+  const zipStr = new TextDecoder().decode(zipBuf);
+  assert.match(zipStr, /Microsoft\.Flow\/flows\/8f4b2e61-9c44-4d3a-b7f1-52c91a84d301\/definition\.json/);
+  assert.match(zipStr, /ListFeedItems/);
+  assert.match(zipStr, /V4CalendarPostItem/);
   const atomXml = generateDtekAtomFeed(gistState, `https://example.com/calendar/rss/${calToken}.xml`, new Date("2026-12-09T10:00:00Z"));
   assert.match(atomXml, /<feed xmlns="http:\/\/www\.w3\.org\/2005\/Atom">/);
   assert.match(atomXml, /<id>DTEK-2026-12-09-1400-1800<\/id>/);

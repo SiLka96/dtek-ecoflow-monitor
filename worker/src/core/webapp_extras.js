@@ -237,7 +237,7 @@ export function generateDtekAtomFeed(state, feedSelfUrl = "https://example.com/c
   ].join("\n");
 }
 
-export function buildCalendarSubscribeHtml(calHttpsUrl, calWebcalUrl) {
+export function buildCalendarSubscribeHtml(calHttpsUrl, calWebcalUrl, paZipUrl = "", calRssUrl = "") {
   const escHtml = (s) =>
     String(s || "")
       .replace(/&/g, "&amp;")
@@ -253,48 +253,61 @@ export function buildCalendarSubscribeHtml(calHttpsUrl, calWebcalUrl) {
   <title>Подписка на график ДТЭК</title>
   <style>
     body { margin:0; padding:20px 16px 36px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f1117; color:#f1f5f9; }
-    .wrap { max-width:440px; margin:0 auto; }
+    .wrap { max-width:460px; margin:0 auto; }
     .card { background:#181c25; border:1px solid rgba(255,255,255,0.08); border-radius:16px; padding:18px; margin-bottom:14px; }
-    h1 { font-size:19px; margin:0 0 8px; }
+    h1 { font-size:18px; margin:0 0 8px; }
     p { font-size:13.5px; line-height:1.45; color:#94a3b8; margin:0 0 14px; }
     .btn { display:block; width:100%; box-sizing:border-box; text-align:center; text-decoration:none; font-weight:600; font-size:14.5px; padding:13px 16px; border-radius:12px; border:none; cursor:pointer; margin-bottom:10px; background:#3b82f6; color:#fff; }
     .btn.sec { background:#242a38; color:#e2e8f0; border:1px solid rgba(255,255,255,0.08); }
-    .steps { font-size:13px; line-height:1.5; color:#cbd5e1; margin-top:8px; }
+    .steps { font-size:13px; line-height:1.55; color:#cbd5e1; margin-top:8px; }
     .toast { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); background:#22c55e; color:#08120c; font-weight:600; padding:9px 16px; border-radius:999px; font-size:13px; display:none; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>🍎 Календарь iPhone (автообновление)</h1>
-      <p>Нажми кнопку ниже — iOS предложит <b>«Подписаться»</b> на живой календарь. График ДТЭК будет обновляться автоматически без ручной установки файлов.</p>
-      <a class="btn" id="webcal-link" href="${escHtml(calWebcalUrl)}">📆 Подписаться в Календаре iPhone</a>
-      <button class="btn sec" id="copy-btn" type="button">📋 Скопировать ссылку подписки</button>
+      <h1>⚡ Мгновенная синхронизация M365 (Power Automate · 10 мин)</h1>
+      <p>Готовый пакет для твоего рабочего Microsoft 365 (работает на бесплатной лицензии без Premium-коннекторов, обновляет календарь каждые 10 мин и сам удаляет отменённые слоты):</p>
+      ${paZipUrl ? `<a class="btn" href="${escHtml(paZipUrl)}" download="dtek-outlook-powerautomate.zip">📦 Скачать готовый пакет Power Automate (.zip)</a>` : ""}
+      ${calRssUrl ? `<button class="btn sec" id="copy-rss-btn" type="button">📋 Скопировать RSS-ссылку для Power Automate</button>` : ""}
       <div class="steps">
-        <b>Если окно не открылось само:</b><br/>
-        1. Нажми в правом нижнем углу иконку <b>Safari (компас)</b> или скопируй ссылку выше.<br/>
-        2. В приложении <b>Календарь</b> внизу нажми <b>Календари → Добавить календарь → Добавить подписной календарь</b> и вставь ссылку.
+        <b>Как импортировать за 20 секунд в рабочем браузере (Edge / Chrome):</b><br/>
+        1. Открой <b>make.powerautomate.com → Мои потоки → Импорт → Импорт пакета (устаревшая версия)</b>.<br/>
+        2. Загрузи скачанный <code>dtek-outlook-powerautomate.zip</code>.<br/>
+        3. Нажми на <b>Office 365 Outlook</b> и <b>RSS</b> → выбери подключение своего аккаунта (если нет — «Создать новое») → нажми <b>Импорт</b> и включи поток.<br/>
+        <i>💡 Совет: если создашь в Outlook отдельный календарь с названием «ДТЭК», поток автоматически будет писать слоты именно в него; иначе — в основной календарь со статусом «Свободен».</i>
       </div>
     </div>
     <div class="card">
-      <h1>📧 Календарь Microsoft Outlook</h1>
-      <p>Живая подписка для рабочего или личного Outlook (синхронизируется на ПК и телефоне автоматически):</p>
+      <h1>🍎 Календарь iPhone (автообновление)</h1>
+      <p>Нажми кнопку ниже — iOS предложит <b>«Подписаться»</b> на живой календарь. График ДТЭК будет обновляться автоматически без ручной установки файлов.</p>
+      <a class="btn sec" id="webcal-link" href="${escHtml(calWebcalUrl)}">📆 Подписаться в Календаре iPhone</a>
+      <button class="btn sec" id="copy-btn" type="button">📋 Скопировать ссылку подписки (.ics)</button>
+      <div class="steps">
+        <b>Если окно на iPhone не открылось само:</b><br/>
+        В приложении <b>Календарь</b> нажми <b>Календари → Добавить календарь → Добавить подписной календарь</b> и вставь ссылку.
+      </div>
+    </div>
+    <div class="card">
+      <h1>📧 Прямая подписка Outlook (.ics)</h1>
       <a class="btn sec" href="${escHtml(outlook.office_url)}" target="_blank" rel="noopener">🏢 Outlook (рабочий Microsoft 365)</a>
       <a class="btn sec" href="${escHtml(outlook.live_url)}" target="_blank" rel="noopener">📧 Outlook.com (личный)</a>
-      <div class="steps">Для классического Outlook на ПК: <b>Календарь → Добавить календарь → Из Интернета</b> → вставь скопированную ссылку.</div>
     </div>
   </div>
-  <div class="toast" id="toast">✅ Ссылка скопирована</div>
+  <div class="toast" id="toast">✅ Скопировано</div>
   <script>
     const webcalUrl = ${JSON.stringify(calWebcalUrl)};
     const httpsUrl = ${JSON.stringify(calHttpsUrl)};
-    setTimeout(() => { try { window.location.href = webcalUrl; } catch (_) {} }, 250);
-    document.getElementById("copy-btn").onclick = async () => {
+    const rssUrl = ${JSON.stringify(calRssUrl)};
+    if (/iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+      setTimeout(() => { try { window.location.href = webcalUrl; } catch (_) {} }, 250);
+    }
+    async function copyVal(val) {
       try {
-        await navigator.clipboard.writeText(httpsUrl);
+        await navigator.clipboard.writeText(val);
       } catch (_) {
         const ta = document.createElement("textarea");
-        ta.value = httpsUrl;
+        ta.value = val;
         document.body.appendChild(ta);
         ta.select();
         document.execCommand("copy");
@@ -303,10 +316,413 @@ export function buildCalendarSubscribeHtml(calHttpsUrl, calWebcalUrl) {
       const t = document.getElementById("toast");
       t.style.display = "block";
       setTimeout(() => { t.style.display = "none"; }, 2200);
-    };
+    }
+    document.getElementById("copy-btn").onclick = () => copyVal(httpsUrl);
+    const rssBtn = document.getElementById("copy-rss-btn");
+    if (rssBtn) rssBtn.onclick = () => copyVal(rssUrl);
   </script>
 </body>
 </html>`;
+}
+
+function crc32Bytes(data) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) {
+    crc ^= data[i];
+    for (let b = 0; b < 8; b++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildStoreZip(files) {
+  const enc = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const f of files) {
+    const nameBytes = enc.encode(f.path);
+    const dataBytes = typeof f.content === "string" ? enc.encode(f.content) : f.content;
+    const crc = crc32Bytes(dataBytes);
+    const size = dataBytes.length;
+
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lhv = new DataView(lh.buffer);
+    lhv.setUint32(0, 0x04034b50, true);
+    lhv.setUint16(4, 20, true);
+    lhv.setUint16(6, 0x0800, true);
+    lhv.setUint16(8, 0, true);
+    lhv.setUint16(10, 0x0000, true);
+    lhv.setUint16(12, 0x5821, true);
+    lhv.setUint32(14, crc, true);
+    lhv.setUint32(18, size, true);
+    lhv.setUint32(22, size, true);
+    lhv.setUint16(26, nameBytes.length, true);
+    lhv.setUint16(28, 0, true);
+    lh.set(nameBytes, 30);
+
+    localParts.push(lh, dataBytes);
+
+    const ch = new Uint8Array(46 + nameBytes.length);
+    const chv = new DataView(ch.buffer);
+    chv.setUint32(0, 0x02014b50, true);
+    chv.setUint16(4, 20, true);
+    chv.setUint16(6, 20, true);
+    chv.setUint16(8, 0x0800, true);
+    chv.setUint16(10, 0, true);
+    chv.setUint16(12, 0x0000, true);
+    chv.setUint16(14, 0x5821, true);
+    chv.setUint32(16, crc, true);
+    chv.setUint32(20, size, true);
+    chv.setUint32(24, size, true);
+    chv.setUint16(28, nameBytes.length, true);
+    chv.setUint16(30, 0, true);
+    chv.setUint16(32, 0, true);
+    chv.setUint16(34, 0, true);
+    chv.setUint16(36, 0, true);
+    chv.setUint32(38, 0, true);
+    chv.setUint32(42, offset, true);
+    ch.set(nameBytes, 46);
+    centralParts.push(ch);
+
+    offset += lh.length + size;
+  }
+
+  let cdSize = 0;
+  for (const c of centralParts) cdSize += c.length;
+
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  const out = new Uint8Array(offset + cdSize + 22);
+  let pos = 0;
+  for (const p of localParts) {
+    out.set(p, pos);
+    pos += p.length;
+  }
+  for (const p of centralParts) {
+    out.set(p, pos);
+    pos += p.length;
+  }
+  out.set(eocd, pos);
+  return out;
+}
+
+export function buildPowerAutomatePackageZip(calRssUrl) {
+  const flowId = "8f4b2e61-9c44-4d3a-b7f1-52c91a84d301";
+  const apiO365Id = "11111111-2222-4333-8444-555555555501";
+  const connO365Id = "11111111-2222-4333-8444-555555555502";
+  const apiRssId = "11111111-2222-4333-8444-555555555503";
+  const connRssId = "11111111-2222-4333-8444-555555555504";
+  const nowIso = new Date().toISOString();
+
+  const targetCalExpr =
+    "@coalesce(first(body('Filter_DTEK_Calendar'))?['id'], first(body('Get_calendars')?['value'])?['id'])";
+
+  const rootManifest = {
+    schema: "1.0",
+    details: {
+      displayName: "ДТЭК График света → Outlook (автосинхронизация 10 мин)",
+      description:
+        "Автоматическая синхронизация графика отключений ДТЭК в календарь Office 365 Outlook каждые 10 минут (стандартные бесплатные коннекторы RSS + Outlook).",
+      createdTime: nowIso,
+      packageTelemetryId: "a3f0c812-71b4-49d0-9223-89e14321c001",
+      creator: "Odesa Power Monitor",
+      sourceEnvironment: "",
+    },
+    resources: {
+      [flowId]: {
+        type: "Microsoft.Flow/flows",
+        suggestedCreationType: "New",
+        creationType: "Existing, New, Update",
+        details: {
+          displayName: "ДТЭК График света → Outlook (10 мин)",
+        },
+        configurableBy: "User",
+        hierarchy: "Root",
+        dependsOn: [apiO365Id, connO365Id, apiRssId, connRssId],
+      },
+      [apiO365Id]: {
+        id: "/providers/Microsoft.PowerApps/apis/shared_office365",
+        name: "shared_office365",
+        type: "Microsoft.PowerApps/apis",
+        suggestedCreationType: "Existing",
+        details: { displayName: "Office 365 Outlook" },
+        configurableBy: "System",
+        hierarchy: "Child",
+        dependsOn: [],
+      },
+      [connO365Id]: {
+        type: "Microsoft.PowerApps/apis/connections",
+        suggestedCreationType: "Existing",
+        creationType: "Existing",
+        details: { displayName: "Office 365 Outlook Account" },
+        configurableBy: "User",
+        hierarchy: "Child",
+        dependsOn: [apiO365Id],
+      },
+      [apiRssId]: {
+        id: "/providers/Microsoft.PowerApps/apis/shared_rss",
+        name: "shared_rss",
+        type: "Microsoft.PowerApps/apis",
+        suggestedCreationType: "Existing",
+        details: { displayName: "RSS" },
+        configurableBy: "System",
+        hierarchy: "Child",
+        dependsOn: [],
+      },
+      [connRssId]: {
+        type: "Microsoft.PowerApps/apis/connections",
+        suggestedCreationType: "Existing",
+        creationType: "Existing",
+        details: { displayName: "RSS Connection" },
+        configurableBy: "User",
+        hierarchy: "Child",
+        dependsOn: [apiRssId],
+      },
+    },
+  };
+
+  const flowsManifest = {
+    packageSchemaVersion: "1.0",
+    flowAssets: {
+      assetPaths: [flowId],
+    },
+  };
+
+  const apisMap = {
+    shared_office365: apiO365Id,
+    shared_rss: apiRssId,
+  };
+
+  const connectionsMap = {
+    shared_office365: connO365Id,
+    shared_rss: connRssId,
+  };
+
+  const definition = {
+    name: flowId,
+    id: `/providers/Microsoft.Flow/flows/${flowId}`,
+    type: "Microsoft.Flow/flows",
+    properties: {
+      apiId: "/providers/Microsoft.PowerApps/apis/shared_flows",
+      displayName: "ДТЭК График света → Outlook (10 мин)",
+      definition: {
+        $schema:
+          "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+        contentVersion: "1.0.0.0",
+        parameters: {
+          $connections: { defaultValue: {}, type: "Object" },
+          $authentication: { defaultValue: {}, type: "SecureObject" },
+        },
+        triggers: {
+          Recurrence: {
+            recurrence: { frequency: "Minute", interval: 10 },
+            type: "Recurrence",
+          },
+        },
+        actions: {
+          List_DTEK_RSS: {
+            runAfter: {},
+            type: "OpenApiConnection",
+            inputs: {
+              host: {
+                connectionName: "shared_rss",
+                operationId: "ListFeedItems",
+                apiId: "/providers/Microsoft.PowerApps/apis/shared_rss",
+              },
+              parameters: {
+                feedUrl: `${calRssUrl}?t=@{ticks(utcNow())}`,
+              },
+              authentication: "@parameters('$authentication')",
+            },
+          },
+          Select_Active_IDs: {
+            runAfter: { List_DTEK_RSS: ["Succeeded"] },
+            type: "Select",
+            inputs: {
+              from: "@coalesce(body('List_DTEK_RSS'), createArray())",
+              select: "@item()?['id']",
+            },
+          },
+          Get_calendars: {
+            runAfter: { Select_Active_IDs: ["Succeeded"] },
+            type: "OpenApiConnection",
+            inputs: {
+              host: {
+                connectionName: "shared_office365",
+                operationId: "CalendarGetTables_V2",
+                apiId: "/providers/Microsoft.PowerApps/apis/shared_office365",
+              },
+              parameters: {},
+              authentication: "@parameters('$authentication')",
+            },
+          },
+          Filter_DTEK_Calendar: {
+            runAfter: { Get_calendars: ["Succeeded"] },
+            type: "Query",
+            inputs: {
+              from: "@coalesce(body('Get_calendars')?['value'], createArray())",
+              where: "@contains(toLower(string(item()?['name'])), 'дтэк')",
+            },
+          },
+          Get_existing_events: {
+            runAfter: { Filter_DTEK_Calendar: ["Succeeded"] },
+            type: "OpenApiConnection",
+            inputs: {
+              host: {
+                connectionName: "shared_office365",
+                operationId: "GetEventsCalendarViewV3",
+                apiId: "/providers/Microsoft.PowerApps/apis/shared_office365",
+              },
+              parameters: {
+                calendarId: targetCalExpr,
+                startDateTimeUtc: "@{addHours(utcNow(), -24)}",
+                endDateTimeUtc: "@{addHours(utcNow(), 72)}",
+              },
+              authentication: "@parameters('$authentication')",
+            },
+          },
+          Cleanup_obsolete_DTEK_events: {
+            runAfter: { Get_existing_events: ["Succeeded"] },
+            type: "Foreach",
+            foreach: "@coalesce(body('Get_existing_events')?['value'], createArray())",
+            actions: {
+              If_obsolete_DTEK_slot: {
+                runAfter: {},
+                type: "If",
+                expression: {
+                  and: [
+                    {
+                      startsWith: [
+                        "@string(items('Cleanup_obsolete_DTEK_events')?['location'])",
+                        "DTEK-",
+                      ],
+                    },
+                    {
+                      not: {
+                        contains: [
+                          "@body('Select_Active_IDs')",
+                          "@string(items('Cleanup_obsolete_DTEK_events')?['location'])",
+                        ],
+                      },
+                    },
+                  ],
+                },
+                actions: {
+                  Delete_event: {
+                    runAfter: {},
+                    type: "OpenApiConnection",
+                    inputs: {
+                      host: {
+                        connectionName: "shared_office365",
+                        operationId: "CalendarDeleteItem_V2",
+                        apiId: "/providers/Microsoft.PowerApps/apis/shared_office365",
+                      },
+                      parameters: {
+                        calendar: targetCalExpr,
+                        event: "@items('Cleanup_obsolete_DTEK_events')?['id']",
+                      },
+                      authentication: "@parameters('$authentication')",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          Select_Existing_Locations: {
+            runAfter: { Cleanup_obsolete_DTEK_events: ["Succeeded"] },
+            type: "Select",
+            inputs: {
+              from: "@coalesce(body('Get_existing_events')?['value'], createArray())",
+              select: "@string(item()?['location'])",
+            },
+          },
+          Create_missing_DTEK_slots: {
+            runAfter: { Select_Existing_Locations: ["Succeeded"] },
+            type: "Foreach",
+            foreach: "@coalesce(body('List_DTEK_RSS'), createArray())",
+            actions: {
+              If_new_DTEK_slot: {
+                runAfter: {},
+                type: "If",
+                expression: {
+                  not: {
+                    contains: [
+                      "@body('Select_Existing_Locations')",
+                      "@string(items('Create_missing_DTEK_slots')?['id'])",
+                    ],
+                  },
+                },
+                actions: {
+                  Create_Outlook_Event: {
+                    runAfter: {},
+                    type: "OpenApiConnection",
+                    inputs: {
+                      host: {
+                        connectionName: "shared_office365",
+                        operationId: "V4CalendarPostItem",
+                        apiId: "/providers/Microsoft.PowerApps/apis/shared_office365",
+                      },
+                      parameters: {
+                        table: targetCalExpr,
+                        "item/subject": "@items('Create_missing_DTEK_slots')?['title']",
+                        "item/start":
+                          "@{formatDateTime(items('Create_missing_DTEK_slots')?['publishDate'], 'yyyy-MM-ddTHH:mm:ss')}",
+                        "item/end":
+                          "@{formatDateTime(items('Create_missing_DTEK_slots')?['updatedOn'], 'yyyy-MM-ddTHH:mm:ss')}",
+                        "item/timeZone": "(UTC) Coordinated Universal Time",
+                        "item/location": "@items('Create_missing_DTEK_slots')?['id']",
+                        "item/body": "@items('Create_missing_DTEK_slots')?['summary']",
+                        "item/showAs": "free",
+                        "item/isReminderOn": false,
+                      },
+                      authentication: "@parameters('$authentication')",
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        outputs: {},
+      },
+      connectionReferences: {
+        shared_office365: {
+          connectionName: "shared-office365-00000000-0000-0000-0000-000000000001",
+          source: "Invoker",
+          id: "/providers/Microsoft.PowerApps/apis/shared_office365",
+          tier: "NotSpecified",
+        },
+        shared_rss: {
+          connectionName: "shared-rss-00000000-0000-0000-0000-000000000002",
+          source: "Invoker",
+          id: "/providers/Microsoft.PowerApps/apis/shared_rss",
+          tier: "NotSpecified",
+        },
+      },
+      flowFailureAlertSubscribed: false,
+      isManaged: false,
+    },
+  };
+
+  return buildStoreZip([
+    { path: "manifest.json", content: JSON.stringify(rootManifest, null, 2) },
+    { path: "Microsoft.Flow/flows/manifest.json", content: JSON.stringify(flowsManifest, null, 2) },
+    { path: `Microsoft.Flow/flows/${flowId}/definition.json`, content: JSON.stringify(definition, null, 2) },
+    { path: `Microsoft.Flow/flows/${flowId}/apisMap.json`, content: JSON.stringify(apisMap, null, 2) },
+    { path: `Microsoft.Flow/flows/${flowId}/connectionsMap.json`, content: JSON.stringify(connectionsMap, null, 2) },
+  ]);
 }
 
 function slotToMin(hhmm) {

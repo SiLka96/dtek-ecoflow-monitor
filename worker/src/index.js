@@ -7,6 +7,7 @@ import { handleWebAppApi } from "./core/webapp_api.js";
 import {
   buildCalendarSubscribeHtml,
   buildIosWidgetPayload,
+  buildPowerAutomatePackageZip,
   generateDtekAtomFeed,
   generateDtekIcs,
   verifyCapabilityToken,
@@ -61,6 +62,24 @@ export default {
       });
     }
 
+    if (request.method === "GET" && pathname.startsWith("/calendar/powerautomate/") && pathname.endsWith(".zip")) {
+      const cfg = loadConfig(env);
+      const token = pathname.slice("/calendar/powerautomate/".length, -".zip".length);
+      if (!(await verifyCapabilityToken(cfg, "ics-calendar-v1", token))) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const calRssUrl = `${url.origin}/calendar/rss/${token}.xml`;
+      const zipBytes = buildPowerAutomatePackageZip(calRssUrl);
+      return new Response(zipBytes, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/zip",
+          "Content-Disposition": 'attachment; filename="dtek-outlook-powerautomate.zip"',
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
     if (request.method === "GET" && pathname.startsWith("/calendar/subscribe/")) {
       const cfg = loadConfig(env);
       const token = pathname.slice("/calendar/subscribe/".length).replace(/\/+$/, "");
@@ -69,7 +88,9 @@ export default {
       }
       const calHttpsUrl = `${url.origin}/calendar/${token}.ics`;
       const calWebcalUrl = calHttpsUrl.replace(/^https?:\/\//i, "webcal://");
-      return new Response(buildCalendarSubscribeHtml(calHttpsUrl, calWebcalUrl), {
+      const paZipUrl = `${url.origin}/calendar/powerautomate/${token}.zip`;
+      const calRssUrl = `${url.origin}/calendar/rss/${token}.xml`;
+      return new Response(buildCalendarSubscribeHtml(calHttpsUrl, calWebcalUrl, paZipUrl, calRssUrl), {
         status: 200,
         headers: {
           "Content-Type": "text/html; charset=utf-8",

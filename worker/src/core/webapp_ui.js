@@ -764,8 +764,11 @@ export function renderMiniAppHtml() {
             '<button class="btn secondary" id="btn-copy-ics">📋 Ссылка .ics</button>' +
             "</div>" +
             '<div class="btn-row" style="margin-top:8px;">' +
-            '<button class="btn secondary" id="btn-open-outlook-work">🏢 Outlook (раб.)</button>' +
+            '<button class="btn secondary" id="btn-open-outlook-work">🏢 Outlook (.ics)</button>' +
             '<button class="btn secondary" id="btn-open-outlook-live">📧 Outlook.com</button>' +
+            "</div>" +
+            '<div style="margin-top:8px;">' +
+            '<button class="btn full" id="btn-open-pa">⚡ Power Automate M365 (обновление каждые 10 мин)</button>' +
             "</div></div>"
           : "") +
         '<div class="card">' +
@@ -1000,6 +1003,11 @@ export function renderMiniAppHtml() {
       const openOutlookLive = document.getElementById("btn-open-outlook-live");
       if (openOutlookLive && state.data?.integrations?.outlook_live_url) {
         openOutlookLive.onclick = () => openExternalLink(state.data.integrations.outlook_live_url);
+      }
+
+      const openPa = document.getElementById("btn-open-pa");
+      if (openPa && state.data?.integrations?.calendar_subscribe_url) {
+        openPa.onclick = () => openExternalLink(state.data.integrations.calendar_subscribe_url);
       }
 
       const copyIcs = document.getElementById("btn-copy-ics");
