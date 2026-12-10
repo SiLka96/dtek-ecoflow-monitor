@@ -1549,6 +1549,92 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(ouk_health["bms_version"], 305)
         self.assertEqual(ouk_health["ac_version"], 106)
 
+    def test_all_notification_builders_and_zero_unbound_globals(self) -> None:
+        import builtins
+        import symtable
+        from notifier import (
+            build_dtek_change_message,
+            build_force_report_message,
+            build_grid_off_message,
+            build_grid_on_message,
+            build_group_changed_message,
+            build_low_soc_message,
+            build_offline_message,
+            build_outage_canceled_message,
+            build_outage_rescheduled_message,
+            build_tomorrow_schedule_message,
+            build_voltage_alert_message,
+        )
+
+        # 1. Exercise every notification builder end-to-end
+        dtek_sample = {
+            "date_today": "2026-12-10",
+            "date_tomorrow": "2026-12-11",
+            "status": "on",
+            "queue": "Черга 1.1",
+            "schedule_today": [{"start": "11:00", "end": "18:00"}],
+            "schedule_tomorrow": [{"start": "14:00", "end": "18:00"}],
+        }
+        eco_sample = {"grid_status": "on", "soc": 85, "ac_enabled": 1, "min_dsg_soc": 20}
+        ouk_sample = {"grid_status": "on", "soc": 92, "ac_enabled": 0}
+
+        msg_chg = build_dtek_change_message(
+            dtek_sample,
+            eco_sample,
+            "on",
+            old_today_slots=[{"start": "10:00", "end": "14:00"}],
+            ouk=ouk_sample,
+            now_kyiv=datetime(2026, 12, 10, 9, 30, tzinfo=KYIV_TZ),
+        )
+        self.assertIn("ДТЭК: обновился график отключений", msg_chg)
+        self.assertIn("11:00–18:00", msg_chg)
+
+        self.assertIn("Свет пропал", build_grid_off_message(dtek_sample, eco_sample, ouk=ouk_sample))
+        self.assertIn("Свет появился", build_grid_on_message(125, dtek_sample, eco_sample, ouk=ouk_sample))
+        self.assertIn("График на завтра", build_tomorrow_schedule_message(dtek_sample))
+        self.assertIn("перенесено", build_outage_rescheduled_message(
+            {"start": "10:00", "end": "14:00"}, {"start": "11:00", "end": "18:00"}, dtek_sample, eco_sample, ouk=ouk_sample
+        ))
+        self.assertIn("отменено", build_outage_canceled_message(
+            {"start": "10:00", "end": "14:00"}, dtek_sample, eco_sample, ouk=ouk_sample
+        ))
+        self.assertIn("Низкий заряд", build_low_soc_message(eco_sample, critical=False))
+        self.assertIn("напряжение", build_voltage_alert_message(255.0, 50.0, False, eco_sample).lower())
+        self.assertIn("снова в сети", build_offline_message(False, eco_sample, dtek_sample, ouk_sample))
+        self.assertIn("изменил очередь", build_group_changed_message("1.1", "1.2"))
+        self.assertTrue(len(build_force_report_message("HYBRID", dtek_sample, eco_sample, ouk=ouk_sample)) > 20)
+
+        # 2. Static symtable check across ALL Python files so undefined variables can NEVER ship
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        allowed_builtins = set(dir(builtins)) | {"__annotations__", "__file__", "__name__", "__doc__", "__package__"}
+        unbound: list[str] = []
+
+        def walk_tbl(tbl: symtable.SymbolTable, ancestors: set[str], rel_path: str) -> None:
+            defined_here = {
+                s.get_name()
+                for s in tbl.get_symbols()
+                if s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace()
+            }
+            vis = ancestors | defined_here
+            for sym in tbl.get_symbols():
+                name = sym.get_name()
+                if sym.is_referenced() and not (
+                    sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace()
+                ):
+                    if name not in vis and name not in allowed_builtins:
+                        unbound.append(f"{rel_path}:{tbl.get_lineno()} ({tbl.get_name()}): {name}")
+            for child in tbl.get_children():
+                walk_tbl(child, vis, rel_path)
+
+        for py_file in sorted(repo_root.rglob("*.py")):
+            if ".venv" in py_file.parts:
+                continue
+            src = py_file.read_text(encoding="utf-8")
+            top = symtable.symtable(src, str(py_file), "exec")
+            walk_tbl(top, set(), str(py_file.relative_to(repo_root)))
+
+        self.assertEqual(unbound, [], f"Unbound global variables detected: {unbound}")
+
 
 if __name__ == "__main__":
     unittest.main()

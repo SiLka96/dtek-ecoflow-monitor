@@ -1148,7 +1148,9 @@ def build_dtek_change_message(
     prev_status: str | None,
     old_today_slots: list[dict[str, str]] | None = None,
     ouk: dict[str, Any] | None = None,
+    now_kyiv: datetime | None = None,
 ) -> str:
+    now = now_kyiv or datetime.now(KYIV_TZ)
     status = dtek.get("status", "")
     if status == "emergency" and prev_status != "emergency":
         header = "🚨 <b>ДТЭК: экстренное отключение света</b>"
@@ -1162,7 +1164,7 @@ def build_dtek_change_message(
         header = "📅 <b>ДТЭК: обновился график отключений</b>"
 
     lines = [header]
-    countdown = format_dtek_countdown(dtek, datetime.now(KYIV_TZ))
+    countdown = format_dtek_countdown(dtek, now)
     if countdown:
         lines.append(countdown)
     lines.append("")

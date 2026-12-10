@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from datetime import datetime, timedelta
@@ -686,10 +687,21 @@ def main() -> int:
             ):
                 curr_dtek_status = dtek_fresh.get("status")
                 active_reply = state.get("active_outage_message_id")
-                sent_id = _notify(
-                    build_dtek_change_message(dtek_fresh, eco_data, prev_status, diff_old_slots, ouk=ouk_data),
-                    reply_to=active_reply,
-                )
+                try:
+                    sent_id = _notify(
+                        build_dtek_change_message(
+                            dtek_fresh,
+                            eco_data,
+                            prev_status,
+                            diff_old_slots,
+                            ouk=ouk_data,
+                            now_kyiv=now_kyiv,
+                        ),
+                        reply_to=active_reply,
+                    )
+                except Exception as notify_exc:
+                    print(f"WARNING: build_dtek_change_message failed: {type(notify_exc).__name__}: {notify_exc}", file=sys.stderr)
+                    sent_id = None
                 if curr_dtek_status in ("stabilization", "planned", "emergency", "outage"):
                     if active_reply is None and sent_id is not None:
                         state["active_outage_message_id"] = sent_id
@@ -933,5 +945,11 @@ if __name__ == "__main__":
             cfg_safe = load_config()
         except Exception:
             pass
-        print(f"ERROR: {type(exc).__name__}: {redact_text(str(exc), cfg_safe)}", file=sys.stderr)
+        err_msg = f"{type(exc).__name__}: {redact_text(str(exc), cfg_safe)}"
+        print(f"ERROR: {err_msg}", file=sys.stderr)
+        ev_name = os.getenv("GITHUB_EVENT_NAME", "")
+        kyiv_hour = datetime.now(KYIV_TZ).hour
+        if ev_name in ("schedule", "repository_dispatch") and 0 <= kyiv_hour < 9:
+            print(f"::warning::Suppressed night cron exit(1) (00:00-09:00 Kyiv) to prevent email spam: {err_msg}")
+            sys.exit(0)
         sys.exit(1)
