@@ -635,27 +635,52 @@ export function renderMiniAppHtml() {
       let calcResHtml = "";
       if (totalW > 0) {
         const rows = [];
+        const INV_EFF = 0.9;
         if (ef.active && ef.soc !== null) {
-          const efRes = d.settings.router_reserve_25 ? 25 : 20;
-          if (totalW > 800) {
-            rows.push("• <b>EcoFlow:</b> ⛔ Слишком мощно (&gt;800 Вт) — включай в OUKITEL");
+          const efRes = d.settings.router_reserve_25 ? 25 : (ef.min_dsg_soc ?? 0);
+          if (totalW > 1600) {
+            rows.push(
+              "• <b>EcoFlow (" + ef.soc + "%):</b> ⛔ Выше предела X-Boost (1600 Вт) — включай в OUKITEL (до 1800 Вт)"
+            );
           } else {
-            const efWh = 768 * Math.max(0, (ef.soc - efRes) / 100) * 0.85;
-            const efMin = Math.max(1, Math.round((efWh / totalW) * 60));
-            rows.push("• <b>EcoFlow (" + ef.soc + "%):</b> хватит на <b>~" + fmtMin(efMin) + "</b>");
+            const efFullWh = 768 * Math.max(0, ef.soc / 100) * INV_EFF;
+            const efFullMin = efFullWh > 0 ? Math.max(1, Math.round((efFullWh / totalW) * 60)) : 0;
+            let timeText = "";
+            if (efRes > 0) {
+              if (ef.soc > efRes) {
+                const efResWh = 768 * ((ef.soc - efRes) / 100) * INV_EFF;
+                const efResMin = Math.max(1, Math.round((efResWh / totalW) * 60));
+                timeText =
+                  "до резерва " + efRes + "% — <b>~" + fmtMin(efResMin) + "</b> · до 0% — <b>~" + fmtMin(efFullMin) + "</b>";
+              } else {
+                timeText =
+                  "уже ниже резерва " + efRes + "% · до 0% — <b>~" + fmtMin(efFullMin) + "</b>";
+              }
+            } else {
+              timeText = "до 0% — <b>~" + fmtMin(efFullMin) + "</b>";
+            }
+            const xboostNote =
+              totalW > 800
+                ? '<div class="ctrl-desc" style="margin-top:2px;color:#fbbf24;">⚡ Нагрузка &gt;800 Вт: EcoFlow включит X-Boost (до 1600 Вт за счёт снижения напряжения — для чайника/фена ок, а холодильник или ПК лучше в OUKITEL).</div>'
+                : "";
+            rows.push("<div>• <b>EcoFlow (" + ef.soc + "%):</b> " + timeText + xboostNote + "</div>");
           }
         }
         if (ouk.active && ouk.soc !== null) {
           if (totalW > 1800) {
-            rows.push("• <b>OUKITEL:</b> ⛔ Превышает предел 1800 Вт");
+            rows.push("<div>• <b>OUKITEL (" + ouk.soc + "%):</b> ⛔ Выше номинала 1800 Вт</div>");
           } else {
-            const oukWh = 1024 * Math.max(0, (ouk.soc - 10) / 100) * 0.85;
-            const oukMin = Math.max(1, Math.round((oukWh / totalW) * 60));
-            rows.push("• <b>OUKITEL (" + ouk.soc + "%):</b> хватит на <b>~" + fmtMin(oukMin) + "</b>");
+            const oukFullWh = 1024 * Math.max(0, ouk.soc / 100) * INV_EFF;
+            const oukFullMin = oukFullWh > 0 ? Math.max(1, Math.round((oukFullWh / totalW) * 60)) : 0;
+            rows.push("<div>• <b>OUKITEL (" + ouk.soc + "%):</b> до 0% — <b>~" + fmtMin(oukFullMin) + "</b></div>");
           }
         }
         calcResHtml =
-          '<div class="calc-res"><div style="font-weight:700;margin-bottom:4px;">Выбрано: ' + totalW + " Вт</div>" + rows.join("<br>") + "</div>";
+          '<div class="calc-res">' +
+          '<div style="font-weight:700;margin-bottom:6px;">Выбрано: ' + totalW + " Вт</div>" +
+          rows.join('<div style="height:6px;"></div>') +
+          '<div class="ctrl-desc" style="margin-top:8px;font-size:11.5px;">Расчёт: EcoFlow 768 Вт·ч (номинал 800 Вт / X-Boost 1600 Вт) · OUKITEL 1024 Вт·ч (номинал 1800 Вт) · КПД инвертора ~90%</div>' +
+          "</div>";
       }
       html +=
         '<div class="card">' +

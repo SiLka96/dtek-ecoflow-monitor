@@ -279,7 +279,7 @@ def evaluate_station_runway(
         soc = station.get("soc")
         w_out = station.get("watts_out")
         if soc is not None and w_out is not None and float(w_out) > 5.0:
-            usable_wh = float(battery_wh) * max(0.0, (float(soc) - float(min_reserve_pct)) / 100.0) * 0.85
+            usable_wh = float(battery_wh) * max(0.0, (float(soc) - float(min_reserve_pct)) / 100.0) * 0.90
             est_remain_min = max(1, int(round((usable_wh / float(w_out)) * 60.0)))
 
     end_dt: datetime | None = None

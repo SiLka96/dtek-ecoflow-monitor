@@ -281,7 +281,7 @@ export function evaluateStationRunway(station, batteryWh, minReservePct, dtek, n
     const soc = station.soc;
     const wOut = station.watts_out;
     if (soc !== null && soc !== undefined && wOut !== null && wOut !== undefined && Number(wOut) > 5) {
-      const usableWh = Number(batteryWh) * Math.max(0, (Number(soc) - Number(minReservePct)) / 100) * 0.85;
+      const usableWh = Number(batteryWh) * Math.max(0, (Number(soc) - Number(minReservePct)) / 100) * 0.9;
       estRemainMin = Math.max(1, Math.round((usableWh / Number(wOut)) * 60));
     }
   }
