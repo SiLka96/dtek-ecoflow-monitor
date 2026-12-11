@@ -2,6 +2,11 @@ name: Sign Apple Shortcuts
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'shortcuts_pack/unsigned/**'
+      - '.github/workflows/sign-shortcuts.yml'
 
 jobs:
   sign:
@@ -13,7 +18,7 @@ jobs:
       - name: Sign all .shortcut files
         run: |
           mkdir -p signed
-          for f in unsigned/*.shortcut; do
+          for f in shortcuts_pack/unsigned/*.shortcut; do
             base=$(basename "$f")
             echo "Signing $base..."
             shortcuts sign --mode anyone --input "$f" --output "signed/$base"
