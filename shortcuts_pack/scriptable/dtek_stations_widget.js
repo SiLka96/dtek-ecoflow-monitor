@@ -5,7 +5,7 @@
 // 4. Добавь виджет Scriptable (Small или Medium) на рабочий стол iPhone 13
 
 const WORKER_URL = "https://dtek-ecoflow-worker.silka96-power.workers.dev/api/status";
-const API_TOKEN = "_2w7NOIn6KWM4sUVB3fuPhuOZvkuUSkJ";
+const API_TOKEN = "YOUR_SECRET_TOKEN";
 
 const CACHE_FILE = "dtek_stations_cache.json";
 const fm = FileManager.local();
