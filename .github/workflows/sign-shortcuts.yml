@@ -1,0 +1,27 @@
+name: Sign Apple Shortcuts
+
+on:
+  workflow_dispatch:
+
+jobs:
+  sign:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sign all .shortcut files
+        run: |
+          mkdir -p signed
+          for f in unsigned/*.shortcut; do
+            base=$(basename "$f")
+            echo "Signing $base..."
+            shortcuts sign --mode anyone --input "$f" --output "signed/$base"
+          done
+          ls -lh signed/
+
+      - name: Upload signed shortcuts artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-shortcuts
+          path: signed/*.shortcut

@@ -6,3 +6,6 @@ compatibility_date = "2025-11-01"
 GH_REPO = "SiLka96/dtek-ecoflow-monitor"
 TELEGRAM_MINIAPP_URL = "https://t.me/odesa_light_monitor_bot?startapp=panel"
 WEBAPP_URL = "https://dtek-ecoflow-worker.silka96-power.workers.dev/app"
+
+# Secrets (set via `wrangler secret put <NAME>`):
+# - STATUS_API_TOKEN: Bearer token for GET /api/status (iOS Shortcuts / Scriptable)

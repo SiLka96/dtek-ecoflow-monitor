@@ -4,6 +4,7 @@ import { fetchEcoFlowStatus } from "./core/ecoflow.js";
 import { fetchOukitelStatus } from "./core/oukitel.js";
 import { handleUpdate } from "./core/router.js";
 import { handleWebAppApi } from "./core/webapp_api.js";
+import { buildStatusPayload } from "./core/status_api.js";
 import {
   buildCalendarSubscribeHtml,
   buildIosWidgetPayload,
@@ -24,6 +25,25 @@ function timingSafeEqualStr(a, b) {
     diff |= (ba[i] ?? 0) ^ (bb[i] ?? 0);
   }
   return diff === 0;
+}
+
+const STATUS_CACHE_TTL_MS = 60_000;
+const statusStateCache = new Map();
+
+async function loadStateCached(cfg) {
+  const key = cfg.gistId || "default";
+  const now = Date.now();
+  const cached = statusStateCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.state;
+  }
+  const state = await loadState(cfg);
+  statusStateCache.set(key, { state, expiresAt: now + STATUS_CACHE_TTL_MS });
+  return state;
+}
+
+export function resetStatusCacheForTests() {
+  statusStateCache.clear();
 }
 
 export default {
@@ -118,6 +138,31 @@ export default {
       return new Response(generateDtekIcs(state, new Date()), {
         status: 200,
         headers,
+      });
+    }
+
+    if (request.method === "GET" && pathname === "/api/status") {
+      const expectedToken = String(env?.STATUS_API_TOKEN || "").trim();
+      const authHeader = request.headers.get("Authorization") || "";
+      const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader);
+      const providedToken = bearerMatch ? bearerMatch[1].trim() : "";
+
+      if (!expectedToken || !providedToken || !timingSafeEqualStr(providedToken, expectedToken)) {
+        return new Response(JSON.stringify({ error: "unauthorized" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        });
+      }
+
+      const cfg = loadConfig(env);
+      const state = await loadStateCached(cfg);
+      const payload = buildStatusPayload(state, new Date());
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "private, max-age=60",
+        },
       });
     }
 

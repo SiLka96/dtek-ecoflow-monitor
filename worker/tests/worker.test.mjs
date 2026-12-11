@@ -2515,3 +2515,91 @@ test("12 Smart Features: ICS calendar, iOS widget, safe light windows, scenes, a
 
 
 
+
+test("GET /api/status enforces Bearer auth, formats Kyiv time, caches Gist 60s, and handles stale stations", async () => {
+  const { default: worker, resetStatusCacheForTests } = await import("../src/index.js");
+  const { buildStatusPayload } = await import("../src/core/status_api.js");
+  resetStatusCacheForTests();
+
+  const sampleState = {
+    effective_grid_status: "on",
+    dtek_cache: {
+      status: "on",
+      schedule_today: [{ start: "20:00", end: "23:00" }],
+    },
+    ecoflow: { last_soc: 84, watts_in: 0, watts_out: 120, offline_streak: 0 },
+    oukitel: { last_soc: 91, watts_in: 0, watts_out: 0, offline_streak: 0 },
+  };
+
+  const payload = buildStatusPayload(sampleState, new Date("2026-12-11T17:15:00Z"));
+  assert.equal(payload.updated_at, "19:15");
+  assert.equal(payload.power_on, true);
+  assert.equal(payload.next_event, "Отключение в 20:00");
+  assert.equal(payload.text, "⚡ Свет есть | EcoFlow: 84% | OUKITEL: 91% | Откл: 20:00");
+  assert.deepEqual(payload.ecoflow, { soc: 84, watts_in: 0, watts_out: 120, online: true });
+  assert.deepEqual(payload.oukitel, { soc: 91, watts_in: 0, watts_out: 0, online: true });
+
+  const stalePayload = buildStatusPayload({ effective_grid_status: "off", ecoflow: { last_soc: 50, offline_streak: 2 } }, new Date("2026-12-11T17:15:00Z"));
+  assert.equal(stalePayload.power_on, false);
+  assert.deepEqual(stalePayload.ecoflow, { soc: null, watts_in: 0, watts_out: 0, online: false });
+  assert.deepEqual(stalePayload.oukitel, { soc: null, watts_in: 0, watts_out: 0, online: false });
+
+  const env = {
+    STATUS_API_TOKEN: "super-secret-status-token",
+    GIST_ID: "gist-status-test",
+    GIST_TOKEN: "ghp_test",
+  };
+
+  const unauth = await worker.fetch(new Request("https://example.com/api/status"), env);
+  assert.equal(unauth.status, 401);
+  assert.deepEqual(await unauth.json(), { error: "unauthorized" });
+
+  const badAuth = await worker.fetch(
+    new Request("https://example.com/api/status", {
+      headers: { Authorization: "Bearer wrong-token" },
+    }),
+    env
+  );
+  assert.equal(badAuth.status, 401);
+
+  let gistFetchCount = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.github.com/gists/")) {
+      gistFetchCount += 1;
+      return new Response(
+        JSON.stringify({ files: { "state.json": { content: JSON.stringify(sampleState) } } }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  try {
+    const ok1 = await worker.fetch(
+      new Request("https://example.com/api/status", {
+        headers: { Authorization: "Bearer super-secret-status-token" },
+      }),
+      env
+    );
+    assert.equal(ok1.status, 200);
+    assert.equal(ok1.headers.get("Content-Type"), "application/json; charset=utf-8");
+    assert.equal(ok1.headers.get("Cache-Control"), "private, max-age=60");
+    const body1 = await ok1.json();
+    assert.equal(body1.power_on, true);
+    assert.equal(body1.ecoflow.soc, 84);
+    assert.equal(gistFetchCount, 1);
+
+    const ok2 = await worker.fetch(
+      new Request("https://example.com/api/status", {
+        headers: { Authorization: "Bearer super-secret-status-token" },
+      }),
+      env
+    );
+    assert.equal(ok2.status, 200);
+    assert.equal(gistFetchCount, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetStatusCacheForTests();
+  }
+});
