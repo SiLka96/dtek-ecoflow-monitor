@@ -395,7 +395,7 @@ def format_oukitel_line(
 
     if eff_gs == "off":
         head = f"🔋 <b>OUKITEL: {soc_str}</b> · от батареи"
-        rw = evaluate_station_runway(ouk, 1024, 10, dtek, now_kyiv)
+        rw = evaluate_station_runway(ouk, 1536, 10, dtek, now_kyiv)
         sub_lines: list[str] = []
         if rw["est_remain_min"] is not None:
             sub_lines.append(f"хватит на ~{format_duration_minutes(rw['est_remain_min'])}")

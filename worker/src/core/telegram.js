@@ -388,7 +388,7 @@ export function formatOukitelLine(ouk, includeVoltage = false, effectiveGrid = n
 
   if (effGs === "off") {
     const head = `🔋 <b>OUKITEL: ${socStr}</b> · от батареи`;
-    const rw = evaluateStationRunway(ouk, 1024, 10, dtek, nowDate);
+    const rw = evaluateStationRunway(ouk, 1536, 10, dtek, nowDate);
     const sub = [];
     if (rw.est_remain_min !== null) sub.push(`хватит на ~${formatDurationMinutes(rw.est_remain_min)}`);
     if (rw.verdict) sub.push(rw.verdict);

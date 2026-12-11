@@ -97,7 +97,7 @@ export async function buildWebAppPayload(cfg, state, ecoData, oukData, nowDate =
 
   const ecoReservePct = Boolean(ecoCtrl.router_reserve_25 ?? true) ? 25 : 20;
   const ecoRunway = ecoData ? evaluateStationRunway(ecoData, 768, ecoReservePct, dtek, nowDate) : null;
-  const oukRunway = oukData ? evaluateStationRunway(oukData, 1024, 10, dtek, nowDate) : null;
+  const oukRunway = oukData ? evaluateStationRunway(oukData, 1536, 10, dtek, nowDate) : null;
 
   const baseOrigin =
     originUrl ||

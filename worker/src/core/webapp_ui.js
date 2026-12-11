@@ -592,7 +592,7 @@ export function renderMiniAppHtml() {
         html +=
           '<div class="card">' +
           '<div class="st-head">' +
-          '<div><div class="st-name">🔋 OUKITEL P1000 Plus</div><div class="st-fresh">' + esc(fmtAge(ouk.telemetry_age_sec)) + "</div></div>" +
+          '<div><div class="st-name">🔋 OUKITEL P1500</div><div class="st-fresh">' + esc(fmtAge(ouk.telemetry_age_sec)) + "</div></div>" +
           gridBadge(ouk.grid_status) +
           "</div>" +
           oukRwHtml +
@@ -670,7 +670,7 @@ export function renderMiniAppHtml() {
           if (totalW > 1800) {
             rows.push("<div>• <b>OUKITEL (" + ouk.soc + "%):</b> ⛔ Выше номинала 1800 Вт</div>");
           } else {
-            const oukFullWh = 1024 * Math.max(0, ouk.soc / 100) * INV_EFF;
+            const oukFullWh = 1536 * Math.max(0, ouk.soc / 100) * INV_EFF;
             const oukFullMin = oukFullWh > 0 ? Math.max(1, Math.round((oukFullWh / totalW) * 60)) : 0;
             rows.push("<div>• <b>OUKITEL (" + ouk.soc + "%):</b> до 0% — <b>~" + fmtMin(oukFullMin) + "</b></div>");
           }
@@ -679,7 +679,7 @@ export function renderMiniAppHtml() {
           '<div class="calc-res">' +
           '<div style="font-weight:700;margin-bottom:6px;">Выбрано: ' + totalW + " Вт</div>" +
           rows.join('<div style="height:6px;"></div>') +
-          '<div class="ctrl-desc" style="margin-top:8px;font-size:11.5px;">Расчёт: EcoFlow 768 Вт·ч (номинал 800 Вт / X-Boost 1600 Вт) · OUKITEL 1024 Вт·ч (номинал 1800 Вт) · КПД инвертора ~90%</div>' +
+          '<div class="ctrl-desc" style="margin-top:8px;font-size:11.5px;">Расчёт: EcoFlow 768 Вт·ч (номинал 800 Вт / X-Boost 1600 Вт) · OUKITEL 1536 Вт·ч (номинал 1800 Вт) · КПД инвертора ~90%</div>' +
           "</div>";
       }
       html +=
