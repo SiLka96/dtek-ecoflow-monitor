@@ -9,6 +9,27 @@ import {
 import { fetchOukitelStatus, setOukitelAcEnabled, setOukitelChargeLimit, setOukitelDcEnabled } from "./oukitel.js";
 import { isAllowedGroupMember } from "./webapp_auth.js";
 import {
+  RICHIE_MORNING_PING_HOUR,
+  RICHIE_NUDGE_DELAY_SEC,
+  buildRichieFedConfirmationHtml,
+  buildRichieMorningPingKeyboard,
+  buildRichieMorningPingMessage,
+  buildRichieNudgeMessage,
+  buildRichieReminderKeyboard,
+  buildRichieReminderMessage,
+  buildRichieResetConfirmKeyboard,
+  buildRichieSnoozedKeyboard,
+  buildRichieStatusKeyboard,
+  buildRichieStatusMessage,
+  escapeHtml,
+  formatRichieActorName,
+  getKyivRichieClock,
+  normalizeRichieForDay,
+  recordRichieFeeding,
+  resetRichieToday,
+  snoozeRichieReminder,
+} from "./richie.js";
+import {
   answerCallbackQuery,
   buildConfirmAcKeyboard,
   buildDashboardKeyboard,
@@ -979,13 +1000,390 @@ async function handleOukitelPortConfirm(cfg, cqId, messageId, port, fetchFn) {
   await answerCallbackQuery(cfg, cqId, toastMsg, false, fetchFn);
 }
 
+async function refreshPinnedKeyboardOnly(cfg, state, nowDate, fetchFn) {
+  if (!state?.pinned_message_id) return;
+  await editMessageReplyMarkup(
+    cfg,
+    cfg.telegramChatId,
+    state.pinned_message_id,
+    buildDashboardKeyboard(cfg, state, nowDate),
+    fetchFn
+  ).catch(() => null);
+}
+
+async function handleRichieFeedAction(cfg, cq, messageId, source, fetchFn) {
+  const nowDate = new Date();
+  const actorName = formatRichieActorName(cq?.from);
+  const { state, result } = await updateState(
+    cfg,
+    (s) => recordRichieFeeding(s, { actorName, source, nowDate }),
+    fetchFn
+  );
+
+  if (!result.ok) {
+    if (result.status === "already_full") {
+      if (source === "reminder" && messageId) {
+        await editMessageReplyMarkup(
+          cfg,
+          cfg.telegramChatId,
+          messageId,
+          { inline_keyboard: [] },
+          fetchFn
+        ).catch(() => null);
+      }
+      await refreshPinnedKeyboardOnly(cfg, state, nowDate, fetchFn);
+      await answerCallbackQuery(cfg, cq.id, "✅ Ричи сегодня уже покормлен 3/3!", false, fetchFn);
+      return;
+    }
+    if (result.status === "double_tap_guard") {
+      const hhmm = formatKyivHHMM(result.lastAt);
+      await answerCallbackQuery(
+        cfg,
+        cq.id,
+        `⏳ Ричи только что покормили в ${hhmm} (${result.elapsedMin} мин назад)`,
+        false,
+        fetchFn
+      );
+      return;
+    }
+    await answerCallbackQuery(cfg, cq.id, "⚠️ Не удалось обновить статус Ричи", false, fetchFn);
+    return;
+  }
+
+  const confirmHtml = buildRichieFedConfirmationHtml(result);
+  const clearOldButtons = async (msgId) => {
+    if (!msgId || Number(msgId) === Number(messageId)) return;
+    await editMessageReplyMarkup(
+      cfg,
+      cfg.telegramChatId,
+      msgId,
+      { inline_keyboard: [] },
+      fetchFn
+    ).catch(() => null);
+  };
+
+  if (source === "reminder" && messageId) {
+    await editMessageText(
+      cfg,
+      cfg.telegramChatId,
+      messageId,
+      confirmHtml,
+      { replyMarkup: { inline_keyboard: [] } },
+      fetchFn
+    ).catch(() => null);
+    await clearOldButtons(result.prevRemindMsgId);
+    await clearOldButtons(result.prevNudgeMsgId);
+    await clearOldButtons(result.prevMorningPingMsgId);
+  } else {
+    if (result.prevRemindMsgId) {
+      await editMessageText(
+        cfg,
+        cfg.telegramChatId,
+        result.prevRemindMsgId,
+        confirmHtml,
+        { replyMarkup: { inline_keyboard: [] } },
+        fetchFn
+      ).catch(() => null);
+    }
+    await clearOldButtons(result.prevNudgeMsgId);
+
+    const isFromMorningPing =
+      messageId &&
+      result.prevMorningPingMsgId &&
+      Number(messageId) === Number(result.prevMorningPingMsgId);
+    const isFromStatusCard =
+      messageId &&
+      Number(messageId) !== Number(state.pinned_message_id) &&
+      !isFromMorningPing;
+
+    if (isFromMorningPing) {
+      await editMessageText(
+        cfg,
+        cfg.telegramChatId,
+        messageId,
+        confirmHtml,
+        { replyMarkup: { inline_keyboard: [] } },
+        fetchFn
+      ).catch(() => null);
+    } else if (isFromStatusCard) {
+      await editMessageText(
+        cfg,
+        cfg.telegramChatId,
+        messageId,
+        buildRichieStatusMessage(state, nowDate),
+        { replyMarkup: buildRichieStatusKeyboard(state, nowDate) },
+        fetchFn
+      ).catch(() => null);
+      await clearOldButtons(result.prevMorningPingMsgId);
+    } else {
+      await clearOldButtons(result.prevMorningPingMsgId);
+      await sendMessage(
+        cfg,
+        cfg.telegramChatId,
+        confirmHtml,
+        { disableNotification: true },
+        fetchFn
+      ).catch(() => null);
+    }
+  }
+
+  await refreshPinnedKeyboardOnly(cfg, state, nowDate, fetchFn);
+
+  let toast;
+  if (result.completedToday) {
+    toast = "✅ Ричи покормлен (3/3) — на сегодня всё!";
+  } else if (result.nextRemindAt) {
+    toast = `✅ Покормил (${result.count}/3) · напомню в ${formatKyivHHMM(result.nextRemindAt)}`;
+  } else {
+    toast = `✅ Покормил (${result.count}/3) · после 12:00 без таймера`;
+  }
+  await answerCallbackQuery(cfg, cq.id, toast, false, fetchFn);
+}
+
+async function handleRichieSnoozeAction(cfg, cq, messageId, fetchFn) {
+  const nowDate = new Date();
+  const actorName = formatRichieActorName(cq?.from);
+  const { state, result } = await updateState(
+    cfg,
+    (s) => snoozeRichieReminder(s, { actorName, nowDate }),
+    fetchFn
+  );
+
+  if (!result.ok) {
+    if (messageId) {
+      await editMessageReplyMarkup(
+        cfg,
+        cfg.telegramChatId,
+        messageId,
+        { inline_keyboard: [] },
+        fetchFn
+      ).catch(() => null);
+    }
+    await refreshPinnedKeyboardOnly(cfg, state, nowDate, fetchFn);
+    await answerCallbackQuery(cfg, cq.id, "✅ Ричи сегодня уже покормлен 3/3!", false, fetchFn);
+    return;
+  }
+
+  const hhmm = formatKyivHHMM(result.nextRemindAt);
+  if (messageId) {
+    await editMessageText(
+      cfg,
+      cfg.telegramChatId,
+      messageId,
+      `⏳ <b>Отложено на 15 мин</b> (${escapeHtml(actorName)})\n🔔 Повторное напоминание придёт в <b>${hhmm}</b>`,
+      { replyMarkup: buildRichieSnoozedKeyboard() },
+      fetchFn
+    ).catch(() => null);
+  }
+  for (const oldId of [result.prevRemindMsgId, result.prevNudgeMsgId]) {
+    if (oldId && Number(oldId) !== Number(messageId)) {
+      await editMessageReplyMarkup(
+        cfg,
+        cfg.telegramChatId,
+        oldId,
+        { inline_keyboard: [] },
+        fetchFn
+      ).catch(() => null);
+    }
+  }
+  await refreshPinnedKeyboardOnly(cfg, state, nowDate, fetchFn);
+  await answerCallbackQuery(cfg, cq.id, `⏰ Напомню через 15 мин (в ${hhmm})`, false, fetchFn);
+}
+
+export async function runRichieCronTick(cfg, nowDate = new Date(), fetchFn = fetch) {
+  if (!cfg.telegramBotToken || !cfg.telegramChatId || !cfg.gistId || !cfg.gistToken) {
+    return { ok: true, skipped: true };
+  }
+
+  const state = await loadState(cfg, fetchFn);
+  const nowSec = Math.floor(nowDate.getTime() / 1000);
+  const { hourNum } = getKyivRichieClock(nowDate);
+  const norm = normalizeRichieForDay(state?.richie, nowDate);
+
+  if (norm.rolledOver) {
+    const { state: resetSt } = await updateState(
+      cfg,
+      (s) => {
+        s.richie = normalizeRichieForDay(s.richie, nowDate).state;
+      },
+      fetchFn
+    );
+    await refreshPinnedKeyboardOnly(cfg, resetSt, nowDate, fetchFn);
+    return { ok: true, action: "daily_reset" };
+  }
+
+  // 1. Due 6h / 15m reminder
+  if (norm.state.next_remind_at && nowSec >= norm.state.next_remind_at) {
+    const { state: claimedState, result: claim } = await updateState(
+      cfg,
+      (s) => {
+        const n = normalizeRichieForDay(s.richie, nowDate);
+        s.richie = n.state;
+        if (s.richie.count >= 3 || !s.richie.next_remind_at || nowSec < s.richie.next_remind_at) {
+          if (s.richie.count >= 3) s.richie.next_remind_at = null;
+          return { due: false };
+        }
+        const snapshot = structuredClone(s.richie);
+        s.richie.next_remind_at = null;
+        s.richie.remind_kind = null;
+        s.richie.last_reminded_at = nowSec;
+        s.richie.nudge_sent_for_meal = null;
+        return { due: true, snapshot };
+      },
+      fetchFn
+    );
+
+    if (!claim?.due) {
+      return { ok: true, action: "already_handled" };
+    }
+
+    const sent = await sendMessage(
+      cfg,
+      cfg.telegramChatId,
+      buildRichieReminderMessage(claim.snapshot),
+      {
+        disableNotification: false,
+        replyMarkup: buildRichieReminderKeyboard(),
+      },
+      fetchFn
+    );
+
+    let latestState = claimedState;
+    if (sent?.message_id) {
+      const res2 = await updateState(
+        cfg,
+        (s) => {
+          s.richie = normalizeRichieForDay(s.richie, nowDate).state;
+          s.richie.active_remind_msg_id = sent.message_id;
+        },
+        fetchFn
+      );
+      latestState = res2.state;
+    }
+    await refreshPinnedKeyboardOnly(cfg, latestState, nowDate, fetchFn);
+    return { ok: true, action: "reminded", messageId: sent?.message_id ?? null };
+  }
+
+  // 2. 11:00 Kyiv safety check-in if breakfast (0/3) hasn't been logged yet
+  if (
+    hourNum === RICHIE_MORNING_PING_HOUR &&
+    norm.state.count === 0 &&
+    !norm.state.morning_ping_sent &&
+    !norm.state.active_remind_msg_id
+  ) {
+    const { result: claim } = await updateState(
+      cfg,
+      (s) => {
+        const n = normalizeRichieForDay(s.richie, nowDate);
+        s.richie = n.state;
+        if (s.richie.count > 0 || s.richie.morning_ping_sent) {
+          return { due: false };
+        }
+        s.richie.morning_ping_sent = true;
+        return { due: true };
+      },
+      fetchFn
+    );
+
+    if (!claim?.due) {
+      return { ok: true, action: "already_handled" };
+    }
+
+    const sent = await sendMessage(
+      cfg,
+      cfg.telegramChatId,
+      buildRichieMorningPingMessage(),
+      {
+        disableNotification: false,
+        replyMarkup: buildRichieMorningPingKeyboard(),
+      },
+      fetchFn
+    );
+
+    if (sent?.message_id) {
+      await updateState(
+        cfg,
+        (s) => {
+          s.richie = normalizeRichieForDay(s.richie, nowDate).state;
+          s.richie.morning_ping_msg_id = sent.message_id;
+        },
+        fetchFn
+      );
+    }
+    return { ok: true, action: "morning_ping", messageId: sent?.message_id ?? null };
+  }
+
+  // 3. 30-min single follow-up nudge if a reminder hasn't been answered
+  const nextMeal = norm.state.count + 1;
+  if (
+    norm.state.active_remind_msg_id &&
+    !norm.state.next_remind_at &&
+    norm.state.count < 3 &&
+    norm.state.last_reminded_at &&
+    nowSec - norm.state.last_reminded_at >= RICHIE_NUDGE_DELAY_SEC &&
+    norm.state.nudge_sent_for_meal !== nextMeal
+  ) {
+    const { result: claim } = await updateState(
+      cfg,
+      (s) => {
+        const n = normalizeRichieForDay(s.richie, nowDate);
+        s.richie = n.state;
+        const meal = s.richie.count + 1;
+        if (
+          !s.richie.active_remind_msg_id ||
+          s.richie.next_remind_at ||
+          s.richie.count >= 3 ||
+          !s.richie.last_reminded_at ||
+          nowSec - s.richie.last_reminded_at < RICHIE_NUDGE_DELAY_SEC ||
+          s.richie.nudge_sent_for_meal === meal
+        ) {
+          return { due: false };
+        }
+        s.richie.nudge_sent_for_meal = meal;
+        return { due: true, snapshot: structuredClone(s.richie) };
+      },
+      fetchFn
+    );
+
+    if (!claim?.due) {
+      return { ok: true, action: "already_handled" };
+    }
+
+    const sent = await sendMessage(
+      cfg,
+      cfg.telegramChatId,
+      buildRichieNudgeMessage(claim.snapshot),
+      {
+        disableNotification: false,
+        replyToMessageId: claim.snapshot.active_remind_msg_id,
+        replyMarkup: buildRichieReminderKeyboard(),
+      },
+      fetchFn
+    );
+
+    if (sent?.message_id) {
+      await updateState(
+        cfg,
+        (s) => {
+          s.richie = normalizeRichieForDay(s.richie, nowDate).state;
+          s.richie.active_nudge_msg_id = sent.message_id;
+        },
+        fetchFn
+      );
+    }
+    return { ok: true, action: "nudged", messageId: sent?.message_id ?? null };
+  }
+
+  return { ok: true, action: "idle" };
+}
+
 async function handleCallbackQuery(cfg, cq, fetchFn) {
   const cqId = cq.id;
   const data = String(cq.data || "");
   const messageId = cq.message?.message_id;
 
   try {
-    return await handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn);
+    return await handleCallbackQueryInner(cfg, cq, cqId, data, messageId, fetchFn);
   } catch (err) {
     const safeMsg = redactText(err?.message || "Временная ошибка", cfg);
     await answerCallbackQuery(cfg, cqId, `❌ ${safeMsg}`.slice(0, 190), true, fetchFn);
@@ -993,7 +1391,7 @@ async function handleCallbackQuery(cfg, cq, fetchFn) {
   }
 }
 
-async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
+async function handleCallbackQueryInner(cfg, cq, cqId, data, messageId, fetchFn) {
   if (data === "cb:refresh_stations") {
     const preState = await loadState(cfg, fetchFn);
     const beforeMeta = structuredClone(preState);
@@ -1295,6 +1693,84 @@ async function handleCallbackQueryInner(cfg, cqId, data, messageId, fetchFn) {
     return;
   }
 
+  if (data === "cb:richie_panel") {
+    await handleRichieFeedAction(cfg, cq, messageId, "panel", fetchFn);
+    return;
+  }
+
+  if (data === "cb:richie_feed") {
+    await handleRichieFeedAction(cfg, cq, messageId, "reminder", fetchFn);
+    return;
+  }
+
+  if (data === "cb:richie_snooze_15") {
+    await handleRichieSnoozeAction(cfg, cq, messageId, fetchFn);
+    return;
+  }
+
+  if (data === "cb:richie_reset_ask") {
+    if (messageId) {
+      await editMessageReplyMarkup(
+        cfg,
+        cfg.telegramChatId,
+        messageId,
+        buildRichieResetConfirmKeyboard(),
+        fetchFn
+      ).catch(() => null);
+    }
+    await answerCallbackQuery(cfg, cqId, "Подтвердите сброс за сегодня", false, fetchFn);
+    return;
+  }
+
+  if (data === "cb:richie_reset_confirm") {
+    const nowDate = new Date();
+    const { state, result } = await updateState(
+      cfg,
+      (s) => resetRichieToday(s, nowDate),
+      fetchFn
+    );
+    for (const oldId of [result.prevRemindMsgId, result.prevNudgeMsgId, result.prevMorningPingMsgId]) {
+      if (oldId) {
+        await editMessageReplyMarkup(
+          cfg,
+          cfg.telegramChatId,
+          oldId,
+          { inline_keyboard: [] },
+          fetchFn
+        ).catch(() => null);
+      }
+    }
+    if (messageId) {
+      await editMessageText(
+        cfg,
+        cfg.telegramChatId,
+        messageId,
+        buildRichieStatusMessage(state, nowDate),
+        { replyMarkup: buildRichieStatusKeyboard(state, nowDate) },
+        fetchFn
+      ).catch(() => null);
+    }
+    await refreshPinnedKeyboardOnly(cfg, state, nowDate, fetchFn);
+    await answerCallbackQuery(cfg, cqId, "🔄 Счётчик Ричи на сегодня сброшен (0/3)", false, fetchFn);
+    return;
+  }
+
+  if (data === "cb:richie_reset_cancel") {
+    const nowDate = new Date();
+    const state = await loadState(cfg, fetchFn);
+    if (messageId) {
+      await editMessageReplyMarkup(
+        cfg,
+        cfg.telegramChatId,
+        messageId,
+        buildRichieStatusKeyboard(state, nowDate),
+        fetchFn
+      ).catch(() => null);
+    }
+    await answerCallbackQuery(cfg, cqId, "Отменено", false, fetchFn);
+    return;
+  }
+
   await answerCallbackQuery(cfg, cqId, "Неизвестная команда", false, fetchFn);
 }
 
@@ -1381,6 +1857,22 @@ async function handleSlashCommand(cfg, message, fetchFn) {
       new Date()
     );
     await sendMessage(cfg, cfg.telegramChatId, body, { disableNotification: quiet }, fetchFn);
+    return;
+  }
+
+  if (cmd === "richie") {
+    const nowDate = new Date();
+    const state = await loadState(cfg, fetchFn);
+    await sendMessage(
+      cfg,
+      cfg.telegramChatId,
+      buildRichieStatusMessage(state, nowDate),
+      {
+        disableNotification: quiet,
+        replyMarkup: buildRichieStatusKeyboard(state, nowDate),
+      },
+      fetchFn
+    );
     return;
   }
 

@@ -642,11 +642,51 @@ def build_alert_miniapp_keyboard(cfg: Config) -> dict[str, Any] | None:
     }
 
 
+def build_richie_button_label(
+    state: dict[str, Any] | None = None,
+    now_ts: float | None = None,
+) -> str:
+    """Format the pinned dashboard button label for Richie's daily feeding timer."""
+    cur_ts = float(now_ts) if now_ts is not None else time.time()
+    today_str = datetime.fromtimestamp(cur_ts, KYIV_TZ).strftime("%Y-%m-%d")
+    raw = state.get("richie") if isinstance(state, dict) else None
+    if not isinstance(raw, dict) or raw.get("date") != today_str:
+        return "🐶 Покормил Ричи (0/3)"
+
+    try:
+        count = max(0, min(3, int(raw.get("count") or 0)))
+    except (TypeError, ValueError):
+        count = 0
+
+    if count >= 3:
+        return "🐶 Ричи сыт (3/3)"
+
+    next_raw = raw.get("next_remind_at")
+    if next_raw is not None:
+        try:
+            next_at = float(next_raw)
+            if next_at > cur_ts:
+                hhmm = datetime.fromtimestamp(next_at, KYIV_TZ).strftime("%H:%M")
+                if raw.get("remind_kind") == "snooze":
+                    return f"🐶 Ричи {count}/3 · напомню в {hhmm}"
+                return f"🐶 Ричи {count}/3 · след. в {hhmm}"
+        except (TypeError, ValueError):
+            pass
+
+    if count > 0 and not bool(raw.get("breakfast_before_noon")):
+        return f"🐶 Покормил Ричи ({count}/3 · без таймера)"
+    if count > 0 and raw.get("active_remind_msg_id"):
+        return f"🐶 Ричи ждёт еду ({count}/3)"
+    return f"🐶 Покормил Ричи ({count}/3)"
+
+
 def build_dashboard_keyboard(
     cfg: Config,
     state: dict[str, Any] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
+    cur_ts = float(now_ts) if now_ts is not None else time.time()
+    richie_row = [{"text": build_richie_button_label(state, cur_ts), "callback_data": "cb:richie_panel"}]
     miniapp_url = getattr(cfg, "telegram_miniapp_url", "") or ""
     if miniapp_url:
         return {
@@ -656,10 +696,10 @@ def build_dashboard_keyboard(
                     {"text": "🔄 Обновить", "callback_data": "cb:refresh_stations"},
                     {"text": "📅 График ДТЭК", "callback_data": "cb:refresh_dtek"},
                 ],
+                richie_row,
             ]
         }
     st = state if isinstance(state, dict) else {}
-    cur_ts = float(now_ts) if now_ts is not None else time.time()
     rows: list[list[dict[str, str]]] = [
         [
             {"text": "🔄 Обновить заряд" if cfg.mode == "HYBRID" else "🔄 Обновить статус", "callback_data": "cb:refresh_stations"},
@@ -718,6 +758,7 @@ def build_dashboard_keyboard(
                 "callback_data": "cb:toggle_auto",
             }
         ])
+    rows.append(richie_row)
     return {"inline_keyboard": rows}
 
 

@@ -33,7 +33,12 @@ import {
   formatDtekCountdown,
   runWithServiceCleanup,
 } from "../src/core/telegram.js";
-import { handleUpdate } from "../src/core/router.js";
+import { handleUpdate, runRichieCronTick } from "../src/core/router.js";
+import {
+  buildRichieButtonLabel,
+  recordRichieFeeding,
+  snoozeRichieReminder,
+} from "../src/core/richie.js";
 import { clearMemberAuthCache, verifyTelegramInitData } from "../src/core/webapp_auth.js";
 import { handleWebAppApi } from "../src/core/webapp_api.js";
 import {
@@ -214,9 +219,10 @@ test("Chat whitelist silently ignores updates from non-whitelisted chats", async
 test("Dynamic inline keyboard reflects active stations and pause state", () => {
   const cfgDtek = loadConfig(baseEnv());
   const kbDtek = buildDashboardKeyboard(cfgDtek, { auto_control_paused: false });
-  assert.equal(kbDtek.inline_keyboard.length, 1);
+  assert.equal(kbDtek.inline_keyboard.length, 2);
   assert.equal(kbDtek.inline_keyboard[0][0].callback_data, "cb:refresh_stations");
   assert.equal(kbDtek.inline_keyboard[0][1].callback_data, "cb:refresh_dtek");
+  assert.equal(kbDtek.inline_keyboard[1][0].callback_data, "cb:richie_panel");
 
   const cfgAll = loadConfig(
     baseEnv({
@@ -230,7 +236,7 @@ test("Dynamic inline keyboard reflects active stations and pause state", () => {
     })
   );
   const kbActive = buildDashboardKeyboard(cfgAll, { auto_control_paused: false, oukitel: { ac_enabled: 1, dc_enabled: 0, ac_chg_limit: 25 } });
-  assert.equal(kbActive.inline_keyboard.length, 12);
+  assert.equal(kbActive.inline_keyboard.length, 13);
   assert.equal(kbActive.inline_keyboard[1][0].callback_data, "cb:ouk_ac_ask");
   assert.match(kbActive.inline_keyboard[1][0].text, /ВКЛ/);
   assert.equal(kbActive.inline_keyboard[2][0].callback_data, "cb:ouk_ac_timer");
@@ -1983,10 +1989,11 @@ test("Mini App HTML, initData HMAC verification, group auth, state/action API, a
 
   // 1. Compact dashboard keyboard when TELEGRAM_MINIAPP_URL is configured
   const kbCompact = buildDashboardKeyboard(cfg, {});
-  assert.equal(kbCompact.inline_keyboard.length, 2);
+  assert.equal(kbCompact.inline_keyboard.length, 3);
   assert.equal(kbCompact.inline_keyboard[0][0].url, "https://t.me/odesa_light_monitor_bot?startapp=panel");
   assert.equal(kbCompact.inline_keyboard[1][0].callback_data, "cb:refresh_stations");
   assert.equal(kbCompact.inline_keyboard[1][1].callback_data, "cb:refresh_dtek");
+  assert.equal(kbCompact.inline_keyboard[2][0].callback_data, "cb:richie_panel");
 
   // 2. GET /app serves native HTML Mini App with 3 tabs
   const appResp = await worker.fetch(new Request("https://example.com/app"), env, {});
@@ -2602,4 +2609,233 @@ test("GET /api/status enforces Bearer auth, formats Kyiv time, caches Gist 60s, 
     globalThis.fetch = origFetch;
     resetStatusCacheForTests();
   }
+});
+
+test("Richie feeding timer: 3x/day, 6h interval, 15m snooze, before-12:00 breakfast rule, and cron", async () => {
+  // 1. Breakfast before 12:00 Kyiv (2026-12-12 09:00 Kyiv = 07:00 UTC) sets +6h timer
+  const morningDate = new Date("2026-12-12T07:00:00Z");
+  const stMorning = {};
+  const r1 = recordRichieFeeding(stMorning, {
+    actorName: "Вячеслав",
+    source: "panel",
+    nowDate: morningDate,
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.meal, 1);
+  assert.equal(r1.breakfastBeforeNoon, true);
+  assert.equal(r1.nextRemindAt, Math.floor(morningDate.getTime() / 1000) + 6 * 3600);
+  assert.match(buildRichieButtonLabel(stMorning, morningDate), /1\/3 · след\. в 15:00/);
+
+  // 2. Double-tap guard blocks accidental re-tap within 30 min on pinned button
+  const tooSoon = new Date("2026-12-12T07:10:00Z");
+  const rGuard = recordRichieFeeding(stMorning, {
+    actorName: "Девушка",
+    source: "panel",
+    nowDate: tooSoon,
+  });
+  assert.equal(rGuard.ok, false);
+  assert.equal(rGuard.status, "double_tap_guard");
+  assert.equal(stMorning.richie.count, 1);
+
+  // 3. Snooze +15m
+  const lunchDue = new Date("2026-12-12T13:00:00Z"); // 15:00 Kyiv
+  const snz = snoozeRichieReminder(stMorning, { actorName: "Девушка", nowDate: lunchDue });
+  assert.equal(snz.ok, true);
+  assert.equal(snz.nextRemindAt, Math.floor(lunchDue.getTime() / 1000) + 15 * 60);
+  assert.match(buildRichieButtonLabel(stMorning, lunchDue), /напомню в 15:15/);
+
+  // 4. Meal 2 (lunch) sets another +6h timer; meal 3 (dinner) stops timers (max 3/day)
+  const lunchFed = new Date("2026-12-12T13:16:00Z");
+  const r2 = recordRichieFeeding(stMorning, { actorName: "Девушка", source: "reminder", nowDate: lunchFed });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.meal, 2);
+  assert.equal(r2.nextRemindAt, Math.floor(lunchFed.getTime() / 1000) + 6 * 3600);
+
+  const dinnerFed = new Date("2026-12-12T19:16:00Z");
+  const r3 = recordRichieFeeding(stMorning, { actorName: "Вячеслав", source: "reminder", nowDate: dinnerFed });
+  assert.equal(r3.ok, true);
+  assert.equal(r3.meal, 3);
+  assert.equal(r3.completedToday, true);
+  assert.equal(r3.nextRemindAt, null);
+  assert.equal(buildRichieButtonLabel(stMorning, dinnerFed), "🐶 Ричи сыт (3/3)");
+
+  const r4 = recordRichieFeeding(stMorning, { actorName: "Вячеслав", source: "panel", nowDate: dinnerFed });
+  assert.equal(r4.ok, false);
+  assert.equal(r4.status, "already_full");
+
+  // 5. After-12:00 breakfast rule: no timer set even if fed at 12:30
+  const afternoonDate = new Date("2026-12-12T10:30:00Z"); // 12:30 Kyiv
+  const stLate = {};
+  const late1 = recordRichieFeeding(stLate, { actorName: "Вячеслав", source: "panel", nowDate: afternoonDate });
+  assert.equal(late1.ok, true);
+  assert.equal(late1.breakfastBeforeNoon, false);
+  assert.equal(late1.nextRemindAt, null);
+  assert.match(buildRichieButtonLabel(stLate, afternoonDate), /1\/3 · без таймера/);
+
+  const eveningDate = new Date("2026-12-12T16:30:00Z");
+  const late2 = recordRichieFeeding(stLate, { actorName: "Девушка", source: "panel", nowDate: eveningDate });
+  assert.equal(late2.ok, true);
+  assert.equal(late2.nextRemindAt, null);
+
+  // 6. Midnight Kyiv rollover resets counter back to 0/3
+  const nextMorning = new Date("2026-12-13T07:00:00Z");
+  assert.equal(buildRichieButtonLabel(stMorning, nextMorning), "🐶 Покормил Ричи (0/3)");
+
+  // 7. End-to-end Worker cron + webhook callback flow ("Кормлю" & "Напомни через 15 минут" + /richie)
+  let remoteState = {
+    pinned_message_id: 555,
+    richie: {
+      date: "2026-12-12",
+      feedings: [{ at: Math.floor(new Date("2026-12-12T07:00:00Z").getTime() / 1000), by: "Вячеслав", meal: 1 }],
+      count: 1,
+      breakfast_before_noon: true,
+      next_remind_at: Math.floor(new Date("2026-12-12T13:00:00Z").getTime() / 1000),
+      remind_kind: "next_meal",
+      active_remind_msg_id: null,
+      last_reminded_at: null,
+    },
+  };
+
+  const cfg = loadConfig(baseEnv({ TELEGRAM_MINIAPP_URL: "https://t.me/odesa_light_monitor_bot?startapp=panel" }));
+  const mockFetch = makeMockFetch([
+    {
+      match: (u, m) => u.includes("api.github.com/gists/") && m === "GET",
+      response: () => ({ json: { files: { "state.json": { content: JSON.stringify(remoteState) } } } }),
+    },
+    {
+      match: (u, m) => u.includes("api.github.com/gists/") && m === "PATCH",
+      response: (_u, _m, body) => {
+        remoteState = JSON.parse(body.files["state.json"].content);
+        return { json: {} };
+      },
+    },
+    {
+      match: (u) => u.includes("/sendMessage"),
+      response: () => ({ json: { ok: true, result: { message_id: 777 } } }),
+    },
+    {
+      match: (u) => u.includes("/editMessageReplyMarkup") || u.includes("/editMessageText") || u.includes("/answerCallbackQuery"),
+      response: () => ({ json: { ok: true, result: true } }),
+    },
+  ]);
+
+  // Cron fires before due -> idle, zero Gist PATCHes
+  const idleRes = await runRichieCronTick(cfg, new Date("2026-12-12T12:59:00Z"), mockFetch);
+  assert.equal(idleRes.action, "idle");
+  assert.equal(mockFetch.calls.filter((c) => c.method === "PATCH").length, 0);
+
+  // Cron fires at due -> sends reminder with 2 buttons ("Кормлю" + "Напомни через 15 минут")
+  const dueRes = await runRichieCronTick(cfg, new Date("2026-12-12T13:00:05Z"), mockFetch);
+  assert.equal(dueRes.action, "reminded");
+  assert.equal(dueRes.messageId, 777);
+  const remSend = mockFetch.calls.find((c) => c.url.includes("/sendMessage"));
+  assert.match(remSend.body.text, /Пора покормить Ричи/);
+  assert.equal(remSend.body.disable_notification, false);
+  assert.deepEqual(
+    remSend.body.reply_markup.inline_keyboard[0].map((b) => b.callback_data),
+    ["cb:richie_feed", "cb:richie_snooze_15"]
+  );
+  assert.equal(remoteState.richie.active_remind_msg_id, 777);
+
+  // User taps "Напомни через 15 минут"
+  const snoozeRes = await handleUpdate(
+    cfg,
+    {
+      callback_query: {
+        id: "cq_snz",
+        from: { id: 1, first_name: "Алина" },
+        message: { message_id: 777, chat: { id: cfg.telegramChatIdNum } },
+        data: "cb:richie_snooze_15",
+      },
+    },
+    mockFetch
+  );
+  assert.equal(snoozeRes.handled, "callback_query");
+  assert.equal(remoteState.richie.remind_kind, "snooze");
+  assert.ok(remoteState.richie.next_remind_at > 0);
+
+  // User taps "Кормлю" -> count becomes 2 and +6h timer is set
+  const feedRes = await handleUpdate(
+    cfg,
+    {
+      callback_query: {
+        id: "cq_fed",
+        from: { id: 2, first_name: "Вячеслав" },
+        message: { message_id: 777, chat: { id: cfg.telegramChatIdNum } },
+        data: "cb:richie_feed",
+      },
+    },
+    mockFetch
+  );
+  assert.equal(feedRes.handled, "callback_query");
+  assert.equal(remoteState.richie.count, 2);
+  assert.equal(remoteState.richie.remind_kind, "next_meal");
+  assert.ok(remoteState.richie.next_remind_at > Math.floor(Date.now() / 1000) + 5 * 3600);
+
+  // /richie command shows feeding summary + reset button
+  const cmdRes = await handleUpdate(
+    cfg,
+    {
+      message: {
+        message_id: 800,
+        chat: { id: cfg.telegramChatIdNum, type: "supergroup" },
+        text: "/richie",
+      },
+    },
+    mockFetch
+  );
+  assert.equal(cmdRes.handled, "command");
+  const lastSent = mockFetch.calls.filter((c) => c.url.includes("/sendMessage")).pop();
+  assert.match(lastSent.body.text, /Ричи · кормление за сегодня \(2\/3\)/);
+  assert.ok(
+    lastSent.body.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "cb:richie_reset_ask")
+  );
+
+  // 8. 30-min unanswered nudge + 11:00 morning check-in
+  remoteState = {
+    pinned_message_id: 555,
+    richie: {
+      date: "2026-12-12",
+      feedings: [],
+      count: 0,
+      breakfast_before_noon: false,
+      next_remind_at: null,
+      remind_kind: null,
+      active_remind_msg_id: null,
+      active_nudge_msg_id: null,
+      morning_ping_sent: false,
+      morning_ping_msg_id: null,
+      nudge_sent_for_meal: null,
+      last_reminded_at: null,
+    },
+  };
+
+  const pingRes = await runRichieCronTick(cfg, new Date("2026-12-12T09:00:05Z"), mockFetch); // 11:00 Kyiv
+  assert.equal(pingRes.action, "morning_ping");
+  assert.equal(remoteState.richie.morning_ping_sent, true);
+  // Second tick in 11:xx does not send duplicate ping
+  const pingDup = await runRichieCronTick(cfg, new Date("2026-12-12T09:05:05Z"), mockFetch);
+  assert.equal(pingDup.action, "idle");
+
+  // Unanswered reminder gets 1 follow-up nudge after 30 minutes
+  const remTs = Math.floor(new Date("2026-12-12T13:00:00Z").getTime() / 1000);
+  remoteState.richie = {
+    date: "2026-12-12",
+    feedings: [{ at: remTs - 6 * 3600, by: "Вячеслав", meal: 1 }],
+    count: 1,
+    breakfast_before_noon: true,
+    next_remind_at: null,
+    remind_kind: null,
+    active_remind_msg_id: 777,
+    active_nudge_msg_id: null,
+    morning_ping_sent: true,
+    morning_ping_msg_id: null,
+    nudge_sent_for_meal: null,
+    last_reminded_at: remTs,
+  };
+  const nudgeRes = await runRichieCronTick(cfg, new Date("2026-12-12T13:30:05Z"), mockFetch);
+  assert.equal(nudgeRes.action, "nudged");
+  assert.equal(remoteState.richie.nudge_sent_for_meal, 2);
+  const nudgeDup = await runRichieCronTick(cfg, new Date("2026-12-12T13:35:05Z"), mockFetch);
+  assert.equal(nudgeDup.action, "idle");
 });

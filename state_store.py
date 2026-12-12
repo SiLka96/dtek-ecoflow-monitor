@@ -44,6 +44,7 @@ def default_state() -> dict[str, Any]:
         "last_tg_emergency_ts": None,
         "manual_override": None,
         "last_manual_dtek_trigger": None,
+        "richie": None,
         "stats": {
             "date": None,
             "outages_count": 0,
@@ -148,6 +149,7 @@ WORKER_OWNED_KEYS = (
     "custom_appliances",
     "manual_override",
     "last_manual_dtek_trigger",
+    "richie",
 )
 
 

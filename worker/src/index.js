@@ -2,7 +2,7 @@ import { loadConfig } from "./core/config.js";
 import { loadState } from "./core/gist.js";
 import { fetchEcoFlowStatus } from "./core/ecoflow.js";
 import { fetchOukitelStatus } from "./core/oukitel.js";
-import { handleUpdate } from "./core/router.js";
+import { handleUpdate, runRichieCronTick } from "./core/router.js";
 import { handleWebAppApi } from "./core/webapp_api.js";
 import { buildStatusPayload } from "./core/status_api.js";
 import {
@@ -230,5 +230,18 @@ export default {
     }
 
     return new Response("OK", { status: 200 });
+  },
+
+  async scheduled(event, env, ctx) {
+    const cfg = loadConfig(env);
+    const nowDate = new Date(event?.scheduledTime || Date.now());
+    const job = runRichieCronTick(cfg, nowDate).catch((err) => {
+      console.error("Worker scheduled error:", err?.name || "Error");
+    });
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(job);
+    } else {
+      await job;
+    }
   },
 };

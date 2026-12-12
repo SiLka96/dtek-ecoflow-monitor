@@ -35,6 +35,7 @@ export function defaultState() {
     last_tg_emergency_ts: null,
     manual_override: null,
     last_manual_dtek_trigger: null,
+    richie: null,
     stats: {
       date: null,
       outages_count: 0,

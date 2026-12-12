@@ -2,7 +2,7 @@ import json
 import pathlib
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
@@ -173,8 +173,9 @@ class TestMonitor(unittest.TestCase):
             ecoflow_sn="",
         )
         kb_dtek = build_dashboard_keyboard(cfg_dtek, {})
-        self.assertEqual(len(kb_dtek["inline_keyboard"]), 1)
+        self.assertEqual(len(kb_dtek["inline_keyboard"]), 2)
         self.assertEqual(kb_dtek["inline_keyboard"][0][0]["callback_data"], "cb:refresh_stations")
+        self.assertEqual(kb_dtek["inline_keyboard"][1][0]["callback_data"], "cb:richie_panel")
 
         cfg_eco = Config(
             telegram_bot_token="t",
@@ -190,7 +191,7 @@ class TestMonitor(unittest.TestCase):
             ecoflow_auto_control=True,
         )
         kb_eco = build_dashboard_keyboard(cfg_eco, {"auto_control_paused": True})
-        self.assertEqual(len(kb_eco["inline_keyboard"]), 7)
+        self.assertEqual(len(kb_eco["inline_keyboard"]), 8)
         self.assertEqual(kb_eco["inline_keyboard"][1][0]["callback_data"], "cb:ef_ac_ask")
         self.assertEqual(kb_eco["inline_keyboard"][2][0]["callback_data"], "cb:ef_ac_timer")
         self.assertIn("Таймер 120 минут для розеток", kb_eco["inline_keyboard"][2][0]["text"])
@@ -201,6 +202,7 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(kb_eco["inline_keyboard"][4][0]["callback_data"], "cb:ef_night_ac")
         self.assertEqual(kb_eco["inline_keyboard"][5][0]["callback_data"], "cb:toggle_economy")
         self.assertEqual(kb_eco["inline_keyboard"][6][0]["text"], "⏸ Авто-режим: НА ПАУЗЕ")
+        self.assertEqual(kb_eco["inline_keyboard"][7][0]["callback_data"], "cb:richie_panel")
 
         # Dashboard shows pause + manual override banner
         now = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
@@ -1232,10 +1234,27 @@ class TestMonitor(unittest.TestCase):
             telegram_miniapp_url="https://t.me/odesa_light_monitor_bot?startapp=panel",
         )
         kb_app = build_dashboard_keyboard(cfg_app, {})
-        self.assertEqual(len(kb_app["inline_keyboard"]), 2)
+        self.assertEqual(len(kb_app["inline_keyboard"]), 3)
         self.assertEqual(kb_app["inline_keyboard"][0][0]["url"], "https://t.me/odesa_light_monitor_bot?startapp=panel")
         self.assertEqual(kb_app["inline_keyboard"][1][0]["callback_data"], "cb:refresh_stations")
         self.assertEqual(kb_app["inline_keyboard"][1][1]["callback_data"], "cb:refresh_dtek")
+        self.assertEqual(kb_app["inline_keyboard"][2][0]["callback_data"], "cb:richie_panel")
+        self.assertIn("Покормил Ричи (0/3)", kb_app["inline_keyboard"][2][0]["text"])
+
+        # Richie worker-owned state preservation & button label parity in Python
+        now_richie = datetime(2026, 12, 12, 10, 0, tzinfo=KYIV_TZ)
+        next_at = int((now_richie + timedelta(hours=6)).timestamp())
+        richie_payload = {
+            "date": "2026-12-12",
+            "count": 1,
+            "breakfast_before_noon": True,
+            "next_remind_at": next_at,
+            "remind_kind": "next_meal",
+        }
+        merged_richie = merge_worker_flags(_merge_defaults({}), {"richie": richie_payload})
+        self.assertEqual(merged_richie["richie"], richie_payload)
+        kb_richie = build_dashboard_keyboard(cfg_app, merged_richie, now_ts=now_richie.timestamp())
+        self.assertEqual(kb_richie["inline_keyboard"][2][0]["text"], "🐶 Ричи 1/3 · след. в 16:00")
         kb_alert = build_alert_miniapp_keyboard(cfg_app)
         self.assertEqual(kb_alert["inline_keyboard"][0][0]["url"], "https://t.me/odesa_light_monitor_bot?startapp=panel")
 

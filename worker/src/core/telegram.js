@@ -1,9 +1,11 @@
 import { redactText } from "./config.js";
+import { buildRichieButtonLabel } from "./richie.js";
 
 export const BOT_COMMANDS = [
   { command: "status", description: "Живой статус станций и ДТЭК" },
   { command: "schedule", description: "График ДТЭК на сегодня и завтра" },
   { command: "panel", description: "Обновить закреплённое табло" },
+  { command: "richie", description: "Кормление Ричи (статус и кнопки)" },
   { command: "turbo", description: "Быстрая зарядка станции" },
   { command: "quiet", description: "Тихая зарядка станции" },
   { command: "diag", description: "Диагностика связи, кэша и температур" },
@@ -581,6 +583,9 @@ function acTimerLabel(title, offAt, nowSec) {
 }
 
 export function buildDashboardKeyboard(cfg, state = null, nowDate = new Date()) {
+  const richieRow = [
+    { text: buildRichieButtonLabel(state, nowDate), callback_data: "cb:richie_panel" },
+  ];
   if (cfg.telegramMiniappUrl) {
     return {
       inline_keyboard: [
@@ -589,6 +594,7 @@ export function buildDashboardKeyboard(cfg, state = null, nowDate = new Date()) 
           { text: "🔄 Обновить", callback_data: "cb:refresh_stations" },
           { text: "📅 График ДТЭК", callback_data: "cb:refresh_dtek" },
         ],
+        richieRow,
       ],
     };
   }
@@ -677,6 +683,8 @@ export function buildDashboardKeyboard(cfg, state = null, nowDate = new Date()) 
       },
     ]);
   }
+
+  rows.push(richieRow);
 
   return { inline_keyboard: rows };
 }
