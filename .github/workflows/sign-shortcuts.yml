@@ -21,12 +21,16 @@ jobs:
           for f in shortcuts_pack/unsigned/*.shortcut; do
             base=$(basename "$f")
             echo "Signing $base..."
-            shortcuts sign --mode anyone --input "$f" --output "signed/$base"
+            if ! out=$(shortcuts sign --mode anyone --input "$f" --output "signed/$base" 2>&1); then
+              echo "::warning::Failed $base: $out"
+            fi
           done
           ls -lh signed/
 
       - name: Upload signed shortcuts artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: signed-shortcuts
           path: signed/*.shortcut
+          if-no-files-found: warn
