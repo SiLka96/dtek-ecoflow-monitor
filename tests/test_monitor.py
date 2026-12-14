@@ -1255,6 +1255,20 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(merged_richie["richie"], richie_payload)
         kb_richie = build_dashboard_keyboard(cfg_app, merged_richie, now_ts=now_richie.timestamp())
         self.assertEqual(kb_richie["inline_keyboard"][2][0]["text"], "🐶 Ричи 1/3 · след. в 16:00")
+
+        # EcoFlow unknown (3W router float) + OUKITEL effective_grid_status='off' + stale DTEK 'on' still triggers router_reserve_25
+        eco_unknown_low = {"grid_status": "unknown", "soc": 24, "min_dsg_soc": 20, "ac_enabled": 1}
+        auto_st = {"router_reserve_25": True}
+        st_eff_off = {"effective_grid_status": "off", "dtek_cache": {"status": "on"}}
+        acts_reserve = plan_ecoflow_actions(
+            cfg_app,
+            eco_unknown_low,
+            [],
+            datetime(2026, 12, 14, 13, 0, tzinfo=KYIV_TZ),
+            auto_st,
+            state=st_eff_off,
+        )
+        self.assertTrue(any(a["kind"] == "ac_enabled" and a["state_val"] == 0 for a in acts_reserve))
         kb_alert = build_alert_miniapp_keyboard(cfg_app)
         self.assertEqual(kb_alert["inline_keyboard"][0][0]["url"], "https://t.me/odesa_light_monitor_bot?startapp=panel")
 

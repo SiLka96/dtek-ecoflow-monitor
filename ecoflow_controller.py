@@ -82,10 +82,15 @@ def plan_ecoflow_actions(
 
     grid_status = eco.get("grid_status")
     dtek_status = ((state or {}).get("dtek_cache") or {}).get("status") if isinstance(state, dict) else None
-    grid_allows_charge = grid_status == "on" or (grid_status == "unknown" and dtek_status in ("on", None))
-    grid_effectively_off = grid_status == "off" or (
-        grid_status == "unknown" and dtek_status in ("stabilization", "planned", "emergency", "outage")
-    )
+    eff_grid = state.get("effective_grid_status") if isinstance(state, dict) else None
+    if grid_status == "unknown" and eff_grid in ("on", "off"):
+        grid_allows_charge = eff_grid == "on"
+        grid_effectively_off = eff_grid == "off"
+    else:
+        grid_allows_charge = grid_status == "on" or (grid_status == "unknown" and dtek_status in ("on", None))
+        grid_effectively_off = grid_status == "off" or (
+            grid_status == "unknown" and dtek_status in ("stabilization", "planned", "emergency", "outage")
+        )
     soc = eco.get("soc")
     min_dsg = int(eco.get("min_dsg_soc") or 20)
     next_outage_min = _minutes_until_next_outage(slots_with_dt, now_kyiv)

@@ -43,6 +43,7 @@ import {
   formatKyivHHMM,
   isDtekOffSuppressed,
   isQuietHoursKyiv,
+  parseKyivSlotEpochMs,
   pinChatMessage,
   runWithServiceCleanup,
   safeDeleteMessage,
@@ -489,25 +490,7 @@ function getKyivClock(nowDate = new Date()) {
 }
 
 function parseSlotKyivEpochMs(dateStr, hhmm) {
-  const [y, mo, d] = String(dateStr || "").split("-").map(Number);
-  if (!y || !mo || !d) return null;
-  if (hhmm === "24:00") {
-    return Date.UTC(y, mo - 1, d + 1, 0, 0) - 2 * 3600 * 1000;
-  }
-  const [h, mi] = String(hhmm || "").split(":").map(Number);
-  if (!Number.isFinite(h) || !Number.isFinite(mi)) return null;
-  // Approximate offset via Intl to Kyiv UTC offset on that day
-  const approxUtc = Date.UTC(y, mo - 1, d, h, mi);
-  const kyivAtApprox = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Europe/Kyiv",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).formatToParts(new Date(approxUtc));
-  const km = {};
-  for (const p of kyivAtApprox) if (p.type !== "literal") km[p.type] = p.value;
-  const diffMin = ((Number(km.hour) % 24) - h) * 60 + (Number(km.minute) - mi);
-  return approxUtc - diffMin * 60 * 1000;
+  return parseKyivSlotEpochMs(dateStr, hhmm);
 }
 
 export function evaluateEconomyUrgency(state, nowDate = new Date()) {
@@ -1073,6 +1056,7 @@ async function handleRichieFeedAction(cfg, cq, messageId, source, fetchFn) {
     ).catch(() => null);
     await clearOldButtons(result.prevRemindMsgId);
     await clearOldButtons(result.prevNudgeMsgId);
+    await clearOldButtons(result.prevSnoozeMsgId);
     await clearOldButtons(result.prevMorningPingMsgId);
   } else {
     if (result.prevRemindMsgId) {
@@ -1086,6 +1070,7 @@ async function handleRichieFeedAction(cfg, cq, messageId, source, fetchFn) {
       ).catch(() => null);
     }
     await clearOldButtons(result.prevNudgeMsgId);
+    await clearOldButtons(result.prevSnoozeMsgId);
 
     const isFromMorningPing =
       messageId &&
@@ -1145,7 +1130,7 @@ async function handleRichieSnoozeAction(cfg, cq, messageId, fetchFn) {
   const actorName = formatRichieActorName(cq?.from);
   const { state, result } = await updateState(
     cfg,
-    (s) => snoozeRichieReminder(s, { actorName, nowDate }),
+    (s) => snoozeRichieReminder(s, { actorName, messageId, nowDate }),
     fetchFn
   );
 
@@ -1175,7 +1160,7 @@ async function handleRichieSnoozeAction(cfg, cq, messageId, fetchFn) {
       fetchFn
     ).catch(() => null);
   }
-  for (const oldId of [result.prevRemindMsgId, result.prevNudgeMsgId]) {
+  for (const oldId of [result.prevRemindMsgId, result.prevNudgeMsgId, result.prevSnoozeMsgId]) {
     if (oldId && Number(oldId) !== Number(messageId)) {
       await editMessageReplyMarkup(
         cfg,
@@ -1224,17 +1209,29 @@ export async function runRichieCronTick(cfg, nowDate = new Date(), fetchFn = fet
           return { due: false };
         }
         const snapshot = structuredClone(s.richie);
+        const prevSnoozeMsgId = s.richie.active_snooze_msg_id ?? null;
         s.richie.next_remind_at = null;
         s.richie.remind_kind = null;
+        s.richie.active_snooze_msg_id = null;
         s.richie.last_reminded_at = nowSec;
         s.richie.nudge_sent_for_meal = null;
-        return { due: true, snapshot };
+        return { due: true, snapshot, prevSnoozeMsgId };
       },
       fetchFn
     );
 
     if (!claim?.due) {
       return { ok: true, action: "already_handled" };
+    }
+
+    if (claim.prevSnoozeMsgId) {
+      await editMessageReplyMarkup(
+        cfg,
+        cfg.telegramChatId,
+        claim.prevSnoozeMsgId,
+        { inline_keyboard: [] },
+        fetchFn
+      ).catch(() => null);
     }
 
     const sent = await sendMessage(
@@ -1729,7 +1726,7 @@ async function handleCallbackQueryInner(cfg, cq, cqId, data, messageId, fetchFn)
       (s) => resetRichieToday(s, nowDate),
       fetchFn
     );
-    for (const oldId of [result.prevRemindMsgId, result.prevNudgeMsgId, result.prevMorningPingMsgId]) {
+    for (const oldId of [result.prevRemindMsgId, result.prevNudgeMsgId, result.prevSnoozeMsgId, result.prevMorningPingMsgId]) {
       if (oldId) {
         await editMessageReplyMarkup(
           cfg,

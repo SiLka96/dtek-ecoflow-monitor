@@ -5,6 +5,7 @@ export const RICHIE_BREAKFAST_DEADLINE_HOUR = 12;
 export const RICHIE_MORNING_PING_HOUR = 11;
 export const RICHIE_NUDGE_DELAY_SEC = 30 * 60;
 export const RICHIE_DOUBLE_TAP_GUARD_SEC = 30 * 60;
+export const RICHIE_REMINDER_DOUBLE_TAP_SEC = 10 * 60;
 
 const MEAL_NAMES = {
   1: "Завтрак",
@@ -69,6 +70,7 @@ export function defaultRichieState(dateStr = null) {
     remind_kind: null,
     active_remind_msg_id: null,
     active_nudge_msg_id: null,
+    active_snooze_msg_id: null,
     morning_ping_sent: false,
     morning_ping_msg_id: null,
     nudge_sent_for_meal: null,
@@ -123,6 +125,7 @@ export function normalizeRichieForDay(rawRichie, nowDate = new Date()) {
       remind_kind: count >= RICHIE_MAX_MEALS ? null : rawRichie.remind_kind || null,
       active_remind_msg_id: rawRichie.active_remind_msg_id ?? null,
       active_nudge_msg_id: rawRichie.active_nudge_msg_id ?? null,
+      active_snooze_msg_id: rawRichie.active_snooze_msg_id ?? null,
       morning_ping_sent: Boolean(rawRichie.morning_ping_sent),
       morning_ping_msg_id: rawRichie.morning_ping_msg_id ?? null,
       nudge_sent_for_meal:
@@ -316,9 +319,10 @@ export function recordRichieFeeding(
     return { ok: false, status: "already_full", richie: r };
   }
 
-  if (source === "panel" && r.feedings.length > 0) {
+  const guardSec = source === "panel" ? RICHIE_DOUBLE_TAP_GUARD_SEC : RICHIE_REMINDER_DOUBLE_TAP_SEC;
+  if (r.feedings.length > 0) {
     const lastAt = Number(r.feedings[r.feedings.length - 1]?.at || 0);
-    if (lastAt > 0 && nowSec - lastAt < RICHIE_DOUBLE_TAP_GUARD_SEC) {
+    if (lastAt > 0 && nowSec - lastAt < guardSec) {
       rootState.richie = r;
       return {
         ok: false,
@@ -339,9 +343,11 @@ export function recordRichieFeeding(
 
   const prevRemindMsgId = r.active_remind_msg_id ?? null;
   const prevNudgeMsgId = r.active_nudge_msg_id ?? null;
+  const prevSnoozeMsgId = r.active_snooze_msg_id ?? null;
   const prevMorningPingMsgId = r.morning_ping_msg_id ?? null;
   r.active_remind_msg_id = null;
   r.active_nudge_msg_id = null;
+  r.active_snooze_msg_id = null;
   r.morning_ping_msg_id = null;
   r.nudge_sent_for_meal = null;
 
@@ -366,6 +372,7 @@ export function recordRichieFeeding(
     completedToday: r.count >= RICHIE_MAX_MEALS,
     prevRemindMsgId,
     prevNudgeMsgId,
+    prevSnoozeMsgId,
     prevMorningPingMsgId,
     richie: r,
   };
@@ -373,7 +380,7 @@ export function recordRichieFeeding(
 
 export function snoozeRichieReminder(
   rootState,
-  { actorName = "Кто-то", nowDate = new Date() } = {}
+  { actorName = "Кто-то", messageId = null, nowDate = new Date() } = {}
 ) {
   const { state: r } = normalizeRichieForDay(rootState?.richie, nowDate);
   const nowSec = Math.floor(nowDate.getTime() / 1000);
@@ -386,10 +393,12 @@ export function snoozeRichieReminder(
 
   const prevRemindMsgId = r.active_remind_msg_id ?? null;
   const prevNudgeMsgId = r.active_nudge_msg_id ?? null;
+  const prevSnoozeMsgId = r.active_snooze_msg_id ?? null;
   r.next_remind_at = nowSec + RICHIE_SNOOZE_SEC;
   r.remind_kind = "snooze";
   r.active_remind_msg_id = null;
   r.active_nudge_msg_id = null;
+  r.active_snooze_msg_id = messageId ?? null;
   r.nudge_sent_for_meal = null;
   rootState.richie = r;
   return {
@@ -399,6 +408,7 @@ export function snoozeRichieReminder(
     actorName: cleanActor,
     prevRemindMsgId,
     prevNudgeMsgId,
+    prevSnoozeMsgId,
     richie: r,
   };
 }
@@ -407,7 +417,8 @@ export function resetRichieToday(rootState, nowDate = new Date()) {
   const { dateStr } = getKyivRichieClock(nowDate);
   const prevRemindMsgId = rootState?.richie?.active_remind_msg_id ?? null;
   const prevNudgeMsgId = rootState?.richie?.active_nudge_msg_id ?? null;
+  const prevSnoozeMsgId = rootState?.richie?.active_snooze_msg_id ?? null;
   const prevMorningPingMsgId = rootState?.richie?.morning_ping_msg_id ?? null;
   rootState.richie = defaultRichieState(dateStr);
-  return { richie: rootState.richie, prevRemindMsgId, prevNudgeMsgId, prevMorningPingMsgId };
+  return { richie: rootState.richie, prevRemindMsgId, prevNudgeMsgId, prevSnoozeMsgId, prevMorningPingMsgId };
 }

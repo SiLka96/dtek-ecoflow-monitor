@@ -57,7 +57,9 @@ function parseKyivDateTimeUtcMs(dateStr, hhmm) {
   if (!Number.isFinite(h) || !Number.isFinite(mi)) return null;
   const approxUtc = Date.UTC(y, mo - 1, is24 ? d + 1 : d, h, mi, 0);
   const kp = getKyivParts(new Date(approxUtc));
-  const diffMin = (kp.hourNum - h) * 60 + (Number(kp.minute) - mi);
+  let diffMin = (kp.hourNum - h) * 60 + (Number(kp.minute) - mi);
+  if (diffMin < -720) diffMin += 1440;
+  else if (diffMin > 720) diffMin -= 1440;
   return approxUtc - diffMin * 60000;
 }
 

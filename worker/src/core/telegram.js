@@ -707,15 +707,17 @@ export function buildConfirmAcKeyboard(target, currentState = null, port = "ac")
   };
 }
 
-function parseKyivSlotEpochMs(dateStr, hhmm) {
+export function parseKyivSlotEpochMs(dateStr, hhmm) {
   const [y, mo, d] = String(dateStr || "").split("-").map(Number);
   if (!y || !mo || !d) return null;
-  const is24 = hhmm === "24:00";
+  const is24 = String(hhmm || "").trim() === "24:00";
   const [h, mi] = is24 ? [0, 0] : String(hhmm || "").split(":").map(Number);
   if (!Number.isFinite(h) || !Number.isFinite(mi)) return null;
   const approxUtc = Date.UTC(y, mo - 1, is24 ? d + 1 : d, h, mi);
   const kp = getKyivParts(new Date(approxUtc));
-  const diffMin = (kp.hourNum - h) * 60 + (Number(kp.minute) - mi);
+  let diffMin = (kp.hourNum - h) * 60 + (Number(kp.minute) - mi);
+  if (diffMin < -720) diffMin += 1440;
+  else if (diffMin > 720) diffMin -= 1440;
   return approxUtc - diffMin * 60000;
 }
 

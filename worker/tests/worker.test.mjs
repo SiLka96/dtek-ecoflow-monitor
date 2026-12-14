@@ -31,11 +31,13 @@ import {
   buildScheduleMessage,
   formatDayVisualSchedule,
   formatDtekCountdown,
+  parseKyivSlotEpochMs,
   runWithServiceCleanup,
 } from "../src/core/telegram.js";
 import { handleUpdate, runRichieCronTick } from "../src/core/router.js";
 import {
   buildRichieButtonLabel,
+  getKyivRichieClock,
   recordRichieFeeding,
   snoozeRichieReminder,
 } from "../src/core/richie.js";
@@ -2682,14 +2684,17 @@ test("Richie feeding timer: 3x/day, 6h interval, 15m snooze, before-12:00 breakf
   assert.equal(buildRichieButtonLabel(stMorning, nextMorning), "🐶 Покормил Ричи (0/3)");
 
   // 7. End-to-end Worker cron + webhook callback flow ("Кормлю" & "Напомни через 15 минут" + /richie)
+  const nowReal = new Date();
+  const nowRealSec = Math.floor(nowReal.getTime() / 1000);
+  const todayRealStr = getKyivRichieClock(nowReal).dateStr;
   let remoteState = {
     pinned_message_id: 555,
     richie: {
-      date: "2026-12-12",
-      feedings: [{ at: Math.floor(new Date("2026-12-12T07:00:00Z").getTime() / 1000), by: "Вячеслав", meal: 1 }],
+      date: todayRealStr,
+      feedings: [{ at: nowRealSec - 6 * 3600, by: "Вячеслав", meal: 1 }],
       count: 1,
       breakfast_before_noon: true,
-      next_remind_at: Math.floor(new Date("2026-12-12T13:00:00Z").getTime() / 1000),
+      next_remind_at: nowRealSec,
       remind_kind: "next_meal",
       active_remind_msg_id: null,
       last_reminded_at: null,
@@ -2720,12 +2725,12 @@ test("Richie feeding timer: 3x/day, 6h interval, 15m snooze, before-12:00 breakf
   ]);
 
   // Cron fires before due -> idle, zero Gist PATCHes
-  const idleRes = await runRichieCronTick(cfg, new Date("2026-12-12T12:59:00Z"), mockFetch);
+  const idleRes = await runRichieCronTick(cfg, new Date((nowRealSec - 60) * 1000), mockFetch);
   assert.equal(idleRes.action, "idle");
   assert.equal(mockFetch.calls.filter((c) => c.method === "PATCH").length, 0);
 
   // Cron fires at due -> sends reminder with 2 buttons ("Кормлю" + "Напомни через 15 минут")
-  const dueRes = await runRichieCronTick(cfg, new Date("2026-12-12T13:00:05Z"), mockFetch);
+  const dueRes = await runRichieCronTick(cfg, new Date((nowRealSec + 5) * 1000), mockFetch);
   assert.equal(dueRes.action, "reminded");
   assert.equal(dueRes.messageId, 777);
   const remSend = mockFetch.calls.find((c) => c.url.includes("/sendMessage"));
@@ -2838,4 +2843,20 @@ test("Richie feeding timer: 3x/day, 6h interval, 15m snooze, before-12:00 breakf
   assert.equal(remoteState.richie.nudge_sent_for_meal, 2);
   const nudgeDup = await runRichieCronTick(cfg, new Date("2026-12-12T13:35:05Z"), mockFetch);
   assert.equal(nudgeDup.action, "idle");
+
+  // 9. Cross-message reminder double-tap guard (10 min) prevents duplicate meal count
+  const stDupRem = {};
+  const m1 = recordRichieFeeding(stDupRem, { actorName: "Алина", source: "panel", nowDate: new Date("2026-12-12T07:00:00Z") });
+  assert.equal(m1.ok, true);
+  const m2 = recordRichieFeeding(stDupRem, { actorName: "Вячеслав", source: "reminder", nowDate: new Date("2026-12-12T07:03:00Z") });
+  assert.equal(m2.ok, false);
+  assert.equal(m2.status, "double_tap_guard");
+
+  // 10. parseKyivSlotEpochMs handles late-night slots (22:00-24:00) in winter (UTC+2) and summer DST (UTC+3) without +24h wrap
+  assert.equal(parseKyivSlotEpochMs("2026-12-14", "22:00"), Date.parse("2026-12-14T20:00:00Z"));
+  assert.equal(parseKyivSlotEpochMs("2026-12-14", "23:30"), Date.parse("2026-12-14T21:30:00Z"));
+  assert.equal(parseKyivSlotEpochMs("2026-12-14", "24:00"), Date.parse("2026-12-14T22:00:00Z"));
+  assert.equal(parseKyivSlotEpochMs("2026-07-14", "21:00"), Date.parse("2026-07-14T18:00:00Z"));
+  assert.equal(parseKyivSlotEpochMs("2026-07-14", "23:30"), Date.parse("2026-07-14T20:30:00Z"));
+  assert.equal(parseKyivSlotEpochMs("2026-07-14", "24:00"), Date.parse("2026-07-14T21:00:00Z"));
 });

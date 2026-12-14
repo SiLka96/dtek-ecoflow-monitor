@@ -864,9 +864,13 @@ def apply_oukitel_actions(
 
     # 2. Charging control (skip if running on battery)
     dtek_status = (state.get("dtek_cache") or {}).get("status") if isinstance(state, dict) else None
-    grid_allows_charge = ouk.get("grid_status") == "on" or (
-        ouk.get("grid_status") == "unknown" and dtek_status == "on"
-    )
+    eff_grid = state.get("effective_grid_status") if isinstance(state, dict) else None
+    if ouk.get("grid_status") == "unknown" and eff_grid in ("on", "off"):
+        grid_allows_charge = eff_grid == "on"
+    else:
+        grid_allows_charge = ouk.get("grid_status") == "on" or (
+            ouk.get("grid_status") == "unknown" and dtek_status == "on"
+        )
     if not grid_allows_charge:
         return notes
 
