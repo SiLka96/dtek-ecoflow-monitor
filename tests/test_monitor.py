@@ -141,11 +141,13 @@ class TestMonitor(unittest.TestCase):
         }
         eco = {"grid_status": "off", "soc": 74, "watts_out": 60, "remain_minutes": 300}
         title, key, soc, dyn = determine_chat_title("HYBRID", dtek, eco, False)
-        self.assertEqual(title, "🔴 Свет | 74%")
-        self.assertEqual((key, soc, dyn), ("off", 74, True))
+        self.assertEqual(title, "🔴 Света нет")
+        self.assertEqual((key, soc, dyn), ("off", None, False))
 
         dash = build_pinned_dashboard("DTEK_ONLY", dtek, None, datetime(2026, 12, 2, 12, 0, tzinfo=KYIV_TZ))
         self.assertIn("3 ч", dash)
+        self.assertNotIn("Станции", dash)
+        self.assertNotIn("EcoFlow", dash)
 
         migrated = _merge_defaults({"warned_slot_ids": ["x"], "ecoflow": {"last_soc": 80}})
         self.assertIn("pinned_message_id", migrated)
@@ -204,7 +206,7 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(kb_eco["inline_keyboard"][6][0]["text"], "⏸ Авто-режим: НА ПАУЗЕ")
         self.assertEqual(kb_eco["inline_keyboard"][7][0]["callback_data"], "cb:richie_panel")
 
-        # Dashboard shows pause + manual override banner
+        # Minimalist pinned dashboard omits technical control banners and station SOC
         now = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
         exp_ts = now.timestamp() + 3600
         dash = build_pinned_dashboard(
@@ -217,8 +219,11 @@ class TestMonitor(unittest.TestCase):
                 "manual_override": {"mode": "turbo", "watts": 800, "expires_at": exp_ts},
             },
         )
-        self.assertIn("Авто-режим на паузе", dash)
-        self.assertIn("Ручная зарядка до 15:00", dash)
+        self.assertIn("🟢 <b>Свет есть</b>", dash)
+        self.assertNotIn("Авто-режим на паузе", dash)
+        self.assertNotIn("Ручная зарядка", dash)
+        self.assertNotIn("EcoFlow", dash)
+        self.assertNotIn("80%", dash)
 
         # Auto-control pause & manual_override guards
         eco = {
@@ -342,24 +347,23 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(parsed_off["grid_status"], "off")
         self.assertEqual(parsed_off["remain_minutes"], 620)
 
-        # Dashboard & chat title for OUKITEL-only HYBRID mode
+        # Minimalist dashboard & chat title for OUKITEL-only HYBRID mode (no station telemetry in chat)
         now = datetime(2026, 12, 2, 14, 0, tzinfo=KYIV_TZ)
         dtek = {"status": "on", "schedule_today": [{"start": "15:00", "end": "18:00"}]}
         dash = build_pinned_dashboard("HYBRID", dtek, None, now, ouk=parsed_on)
         self.assertIn("🟢 <b>Свет есть</b>", dash)
-        self.assertIn("OUKITEL:", dash)
-        self.assertIn("99%", dash)
-        self.assertIn("от сети", dash)
+        self.assertNotIn("OUKITEL:", dash)
+        self.assertNotIn("99%", dash)
         self.assertNotIn("42 Вт", dash)
 
         title, key, soc, dyn = determine_chat_title("HYBRID", dtek, None, False, ouk=parsed_off)
-        self.assertEqual(title, "🔴 Свет | 74%")
-        self.assertEqual((key, soc, dyn), ("off", 74, True))
+        self.assertEqual(title, "🔴 Света нет")
+        self.assertEqual((key, soc, dyn), ("off", None, False))
 
-        # Dual station title (EcoFlow + OUKITEL)
+        # Dual station title stays minimalist without battery percentages
         eco_on = {"grid_status": "on", "soc": 85, "watts_in": 0, "watts_out": 20}
         dual_title, _, _, _ = determine_chat_title("HYBRID", dtek, eco_on, False, ouk=parsed_on)
-        self.assertEqual(dual_title, "🟢 Свет | 85%/99%")
+        self.assertEqual(dual_title, "🟢 Свет есть")
 
         # Cached token reuse + 5032 re-login + auto_control guard
         cfg_ouk = Config(
@@ -467,7 +471,7 @@ class TestMonitor(unittest.TestCase):
         )
         self.assertEqual(parsed_idle["grid_status"], "unknown")
         idle_title, idle_key, _, _ = determine_chat_title("HYBRID", dtek, None, False, ouk=parsed_idle)
-        self.assertEqual((idle_title, idle_key), ("🟢 Свет | 98%", "on"))
+        self.assertEqual((idle_title, idle_key), ("🟢 Свет есть", "on"))
 
         # String ac_switch ("false"/"0") when dataType is ENUM/TEXT must parse as 0 (OFF)
         parsed_str_off = parse_oukitel_telemetry(
@@ -572,7 +576,7 @@ class TestMonitor(unittest.TestCase):
             self.assertEqual(ouk_state_auto["ac_chg_limit"], 100)
             self.assertTrue(any("100%" in n for n in notes))
 
-        # Dual-station chat title updates when OUKITEL SOC shifts >= 5% even if EcoFlow SOC is flat
+        # Legacy chat title with SOC heals to minimalist title; subsequent SOC shifts do not rename chat
         title_state = {
             "last_chat_title": "🟢 Свет | 100%/50%",
             "last_title_status": "on",
@@ -583,8 +587,12 @@ class TestMonitor(unittest.TestCase):
         with patch("notifier.requests.post") as mock_post:
             mock_post.return_value.json.return_value = {"ok": True}
             note = update_chat_title(cfg_ouk_ctrl, title_state, "HYBRID", dtek, eco_flat, False, ouk=ouk_chg)
+            note_same = update_chat_title(
+                cfg_ouk_ctrl, title_state, "HYBRID", dtek, eco_flat, False, ouk={"grid_status": "on", "soc": 80}
+            )
         self.assertEqual(note, "updated")
-        self.assertEqual(title_state["last_chat_title"], "🟢 Свет | 100%/56%")
+        self.assertEqual(title_state["last_chat_title"], "🟢 Свет есть")
+        self.assertEqual(note_same, "unchanged")
 
         # Dashboard keyboard renders clear Russian AC + USB/12V buttons for OUKITEL
         kb_ouk = build_dashboard_keyboard(cfg_ouk_ctrl, {"oukitel": {"ac_enabled": 1, "dc_enabled": 0, "ac_chg_limit": 60}})
@@ -907,8 +915,9 @@ class TestMonitor(unittest.TestCase):
             None,
             ouk={"grid_status": "on", "soc": 55, "ac_enabled": 0, "ac_chg_limit": 25, "temp_c": 33},
         )
-        self.assertIn("ниже 80%", warn_txt)
-        self.assertIn("выключены", warn_txt)
+        self.assertIn("21:30–24:00", warn_txt)
+        self.assertNotIn("ниже 80%", warn_txt)
+        self.assertNotIn("Oukitel", warn_txt)
         self.assertNotIn("33°C", warn_txt)
         pre_kb = build_pre_outage_keyboard(
             cfg_ouk,
@@ -1017,7 +1026,7 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(resolve_effective_grid("HYBRID", {"status": "on"}, parsed_r2p, ouk_float), "on")
         self.assertEqual(resolve_effective_grid("HYBRID", {"status": "stabilization"}, parsed_r2p, ouk_float), "off")
 
-        # 3. Title heals from stuck single-station "🔴 Свет | 91%" -> dual-station "🟢 Свет | 87%/91%"
+        # 3. Title heals from legacy "🔴 Свет | 91%" -> minimalist "🟢 Свет есть"
         stuck_state = {
             "last_chat_title": "🔴 Свет | 91%",
             "last_title_status": "off",
@@ -1027,7 +1036,7 @@ class TestMonitor(unittest.TestCase):
             mock_tg.return_value.json.return_value = {"ok": True}
             note = update_chat_title(cfg_surv, stuck_state, "HYBRID", {"status": "on"}, parsed_r2p, False, ouk=ouk_float)
         self.assertEqual(note, "updated")
-        self.assertEqual(stuck_state["last_chat_title"], "🟢 Свет | 87%/91%")
+        self.assertEqual(stuck_state["last_chat_title"], "🟢 Свет есть")
         self.assertEqual(stuck_state["last_title_status"], "on")
 
         # 4. End-to-end main.py transition: idle float stations + DTEK on->stabilization->on sends BOTH chat messages
@@ -1096,7 +1105,8 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(rc1, 0)
         self.assertEqual(sim_state["effective_grid_status"], "off")
         self.assertTrue(any("Свет пропал" in m for m in sent_chat_msgs))
-        self.assertEqual(set_titles[-1], "🔴 Свет | 87%/91%")
+        self.assertFalse(any("EcoFlow" in m or "OUKITEL" in m for m in sent_chat_msgs))
+        self.assertEqual(set_titles[-1], "🔴 Света нет")
 
         # Now power restores (DTEK -> "on")
         sim_state["last_dtek_check_ts"] = 0
@@ -1125,7 +1135,8 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertEqual(sim_state["effective_grid_status"], "on")
         self.assertTrue(any("Свет появился" in m for m in sent_chat_msgs))
-        self.assertEqual(set_titles[-1], "🟢 Свет | 87%/91%")
+        self.assertFalse(any("EcoFlow" in m or "OUKITEL" in m for m in sent_chat_msgs))
+        self.assertEqual(set_titles[-1], "🟢 Свет есть")
 
     def test_oukitel_hfr_wakeup_staleness_and_early_restoration_guard(self) -> None:
         # 1. Stale OUKITEL shadow (>10 min old) must force grid_status="unknown" & flag is_stale
@@ -1638,8 +1649,13 @@ class TestMonitor(unittest.TestCase):
         )
         self.assertIn("ДТЭК: обновился график отключений", msg_chg)
         self.assertIn("11:00–18:00", msg_chg)
+        self.assertNotIn("EcoFlow", msg_chg)
+        self.assertNotIn("OUKITEL", msg_chg)
 
-        self.assertIn("Свет пропал", build_grid_off_message(dtek_sample, eco_sample, ouk=ouk_sample))
+        grid_off_msg = build_grid_off_message(dtek_sample, eco_sample, ouk=ouk_sample)
+        self.assertIn("Свет пропал", grid_off_msg)
+        self.assertNotIn("EcoFlow", grid_off_msg)
+        self.assertNotIn("OUKITEL", grid_off_msg)
         grid_on_evening = build_grid_on_message(
             125,
             dtek_sample,
@@ -1651,6 +1667,8 @@ class TestMonitor(unittest.TestCase):
         self.assertIn("На сегодня отключений не планируется", grid_on_evening)
         self.assertIn("На завтра — в <b>14:00</b>", grid_on_evening)
         self.assertNotIn("11:00–18:00", grid_on_evening)
+        self.assertNotIn("EcoFlow", grid_on_evening)
+        self.assertNotIn("OUKITEL", grid_on_evening)
 
         cd_tmrw = format_dtek_countdown(dtek_sample, datetime(2026, 12, 10, 22, 5, tzinfo=KYIV_TZ))
         self.assertIn("завтра в 14:00", cd_tmrw)

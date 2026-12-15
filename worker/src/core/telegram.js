@@ -2,13 +2,10 @@ import { redactText } from "./config.js";
 import { buildRichieButtonLabel } from "./richie.js";
 
 export const BOT_COMMANDS = [
-  { command: "status", description: "Живой статус станций и ДТЭК" },
-  { command: "schedule", description: "График ДТЭК на сегодня и завтра" },
-  { command: "panel", description: "Обновить закреплённое табло" },
-  { command: "richie", description: "Кормление Ричи (статус и кнопки)" },
-  { command: "turbo", description: "Быстрая зарядка станции" },
-  { command: "quiet", description: "Тихая зарядка станции" },
-  { command: "diag", description: "Диагностика связи, кэша и температур" },
+  { command: "status", description: "Статус света и график на сегодня" },
+  { command: "schedule", description: "График отключений на сегодня и завтра" },
+  { command: "richie", description: "Кормление Ричи" },
+  { command: "panel", description: "Обновить закреплённую сводку" },
 ];
 
 export function getKyivParts(date = new Date()) {
@@ -835,117 +832,92 @@ export function buildPinnedDashboard(cfg, dtek, eco, state = null, nowDate = new
   const voltageAnomaly = Boolean(state?.ecoflow?.voltage_anomaly);
 
   let header;
-  if (cfg.mode === "HYBRID" && (effGrid === "on" || effGrid === "off")) {
-    if (effGrid === "off") {
-      header = "🔴 <b>Света нет</b>";
-    } else if (voltageAnomaly) {
-      header = "⚡ <b>Свет есть (опасное напряжение!)</b>";
+  if (effGrid === "off") {
+    header = "🔴 <b>Света нет</b>";
+  } else if (effGrid === "on") {
+    if (voltageAnomaly) {
+      header = "⚡ <b>Свет есть (опасное напряжение)</b>";
     } else if (dtekStatus === "emergency") {
-      header = "⚠️ <b>Экстренные отключения (пока со светом)</b>";
+      header = "⚠️ <b>Экстренные отключения (свет пока есть)</b>";
     } else {
       header = "🟢 <b>Свет есть</b>";
     }
   } else if (dtekStatus === "emergency") {
-    header = "⚠️ <b>Экстренное / аварийное отключение</b>";
-  } else if (
-    dtekStatus === "stabilization" ||
-    dtekStatus === "planned" ||
-    dtekStatus === "outage"
-  ) {
-    header = "🔴 <b>Света нет (по данным ДТЭК)</b>";
+    header = "⚠️ <b>Экстренные отключения</b>";
+  } else if (["stabilization", "planned", "outage"].includes(dtekStatus)) {
+    header = "🔴 <b>Света нет</b>";
   } else if (dtekStatus === "on") {
-    header = "🟢 <b>Свет есть (по данным ДТЭК)</b>";
+    header = "🟢 <b>Свет есть</b>";
   } else {
-    header = "🟡 <b>Сайт ДТЭК временно недоступен</b>";
+    header = "🟡 <b>Статус света уточняется</b>";
   }
 
   const lines = [header];
-  const countdown = formatDtekCountdown(dtek, nowDate);
-  if (countdown) lines.push(countdown);
-  lines.push("", ...formatDtekBlock(dtek, true, nowDate, true));
-
-  if (dtek && (!dtek.schedule_tomorrow || dtek.schedule_tomorrow.length === 0) && dtekStatus !== "dtek_unavailable") {
-    lines.push("", "🗓 <b>Завтра:</b> график ещё не опубликовали");
+  if (dtekStatus === "emergency" && effGrid === "off") {
+    lines.push("⚠️ Графики временно не действуют");
+  } else {
+    const countdown = formatDtekCountdown(dtek, nowDate);
+    if (countdown) {
+      lines.push(countdown);
+    } else if (effGrid === "off" && dtek?.end_time) {
+      lines.push(`🕒 Ориентировочно до <b>${dtek.end_time}</b>`);
+    }
   }
 
-  const stationLines = [];
-  if (cfg.ecoflowActive && eco) {
-    const line = formatEcoflowLine(eco, false, effGrid, dtek, nowDate);
-    if (line) stationLines.push(line);
-  }
-  if (cfg.oukitelActive && ouk) {
-    const line = formatOukitelLine(ouk, false, effGrid, dtek, nowDate);
-    if (line) stationLines.push(line);
-  }
-  if (stationLines.length > 0) {
-    lines.push("", "⚡ <b>Станции</b>", `<blockquote>${stationLines.join("\n\n")}</blockquote>`);
+  const kp = getKyivParts(nowDate);
+  if (dtek && (dtek.schedule_today !== undefined || dtekStatus !== "dtek_unavailable")) {
+    const todaySlots = Array.isArray(dtek.schedule_today) ? dtek.schedule_today : [];
+    const tomorrowSlots = Array.isArray(dtek.schedule_tomorrow) ? dtek.schedule_tomorrow : [];
+    const nextTmrwStart = tomorrowSlots.length > 0 ? tomorrowSlots[0]?.start || null : null;
+    lines.push(
+      "",
+      ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, kp.hourNum, Number(kp.minute), nextTmrwStart)
+    );
+    if (tomorrowSlots.length > 0) {
+      lines.push(
+        "",
+        ...formatDayVisualSchedule("🗓", "Завтра", dtek.date_tomorrow, tomorrowSlots, null, 0)
+      );
+    }
+  } else {
+    lines.push("", "ℹ️ <i>График временно недоступен</i>");
   }
 
-  const ctrlLines = formatControlStatusLines(state, nowDate);
-  if (ctrlLines.length > 0) {
-    lines.push("", ...ctrlLines);
-  }
-
-  const kpStamp = getKyivParts(nowDate);
-  lines.push("", `🕒 <i>Обновлено: ${kpStamp.day}.${kpStamp.month} в ${kpStamp.hour}:${kpStamp.minute}</i>`);
+  lines.push("", `🕒 <i>Обновлено в ${kp.hour}:${kp.minute}</i>`);
   return lines.join("\n");
 }
 
 export function determineChatTitle(cfg, dtek, eco, voltageAnomaly = false, ouk = null, suppressDtekOff = false) {
   const dtekStatus = dtek?.status || "dtek_unavailable";
-  const primary = pickPrimaryStation(eco, ouk);
   const effGrid = resolveEffectiveGrid(cfg.mode, dtek, eco, ouk, suppressDtekOff);
-  const activeStations = [eco, ouk].filter(Boolean);
-  const allOffline = activeStations.length > 0 && activeStations.every((s) => s.grid_status === "offline");
 
-  if (cfg.mode === "HYBRID" && primary && (allOffline || effGrid === "on" || effGrid === "off")) {
-    const soc = primary.soc;
-    let socStr;
-    if (eco && ouk && !(eco.grid_status === "offline" && ouk.grid_status === "offline")) {
-      const ecoSocS = eco.soc !== null && eco.soc !== undefined ? `${eco.soc}%` : "?%";
-      const oukSocS = ouk.soc !== null && ouk.soc !== undefined ? `${ouk.soc}%` : "?%";
-      socStr = `${ecoSocS}/${oukSocS}`;
-    } else {
-      socStr = soc !== null && soc !== undefined ? `${soc}%` : "?%";
+  if (effGrid === "off") {
+    return { title: "🔴 Света нет", statusKey: "off", soc: null, dynamicSoc: false };
+  }
+  if (effGrid === "on") {
+    if (voltageAnomaly) {
+      return { title: "⚡ Опасное напряжение", statusKey: "voltage", soc: null, dynamicSoc: false };
     }
-
-    const dynamicSoc = activeStations.some(
-      (s) => s.grid_status === "off" || effGrid === "off" || (s.grid_status === "on" && (s.watts_in ?? 0) > 5)
-    );
-
-    if (allOffline) return { title: `📡 Нет связи | ${socStr}`, statusKey: "offline", soc, dynamicSoc: false };
-    if (effGrid === "on" && voltageAnomaly) return { title: `⚡ Напряжение! | ${socStr}`, statusKey: "voltage", soc, dynamicSoc };
-    if (dtekStatus === "emergency" && effGrid === "on") return { title: `⚠️ Авария | ${socStr}`, statusKey: "emergency", soc, dynamicSoc };
-    if (effGrid === "off") return { title: `🔴 Свет | ${socStr}`, statusKey: "off", soc, dynamicSoc: true };
-    return { title: `🟢 Свет | ${socStr}`, statusKey: "on", soc, dynamicSoc };
+    if (dtekStatus === "emergency") {
+      return { title: "⚠️ Свет есть (экстренные)", statusKey: "emergency", soc: null, dynamicSoc: false };
+    }
+    return { title: "🟢 Свет есть", statusKey: "on", soc: null, dynamicSoc: false };
   }
 
-  if (dtekStatus === "emergency") return { title: "⚠️ Экстренные (ДТЭК)", statusKey: "emergency", soc: null, dynamicSoc: false };
-  if (dtekStatus === "stabilization" || dtekStatus === "planned" || dtekStatus === "outage") {
-    return { title: "🔴 Нет света (ДТЭК)", statusKey: "off", soc: null, dynamicSoc: false };
+  if (dtekStatus === "emergency") {
+    return { title: "⚠️ Экстренные отключения", statusKey: "emergency", soc: null, dynamicSoc: false };
   }
-  if (dtekStatus === "on") return { title: "🟢 Свет (ДТЭК)", statusKey: "on", soc: null, dynamicSoc: false };
-  return { title: "🟡 ДТЭК недоступен", statusKey: "unavailable", soc: null, dynamicSoc: false };
+  if (["stabilization", "planned", "outage"].includes(dtekStatus)) {
+    return { title: "🔴 Света нет", statusKey: "off", soc: null, dynamicSoc: false };
+  }
+  if (dtekStatus === "on") {
+    return { title: "🟢 Свет есть", statusKey: "on", soc: null, dynamicSoc: false };
+  }
+  return { title: "🟡 Статус уточняется", statusKey: "unavailable", soc: null, dynamicSoc: false };
 }
 
 export function buildStatusMessage(cfg, dtek, eco, state = null, nowDate = new Date(), ouk = null) {
-  const effGrid = resolveEffectiveGrid(cfg.mode, dtek, eco, ouk, isDtekOffSuppressed(state, dtek, nowDate));
-  const lines = ["📊 <b>Текущий статус</b>"];
-  const countdown = formatDtekCountdown(dtek, nowDate);
-  if (countdown) lines.push(countdown);
-  lines.push("");
-  lines.push(...formatDtekBlock(dtek, false));
-  if (cfg.ecoflowActive) {
-    lines.push("", formatEcoflowLine(eco, false, effGrid, dtek, nowDate) || "🔋 <b>EcoFlow:</b> нет данных");
-  }
-  if (cfg.oukitelActive) {
-    lines.push("", formatOukitelLine(ouk, false, effGrid, dtek, nowDate) || "🔋 <b>OUKITEL:</b> нет данных");
-  }
-  const ctrlLines = formatControlStatusLines(state, nowDate);
-  if (ctrlLines.length > 0) {
-    lines.push("", ...ctrlLines);
-  }
-  return lines.join("\n");
+  return buildPinnedDashboard(cfg, dtek, eco, state, nowDate, ouk);
 }
 
 export function buildDiagMessage(cfg, state, timings, ecoData, oukData, nowDate = new Date()) {
@@ -1001,16 +973,15 @@ export function buildDiagMessage(cfg, state, timings, ecoData, oukData, nowDate 
 }
 
 export function buildScheduleMessage(dtek, nowDate = new Date()) {
-  if (!dtek) return "⚡ <b>ДТЭК:</b> график ещё не загружен в кэш.";
+  if (!dtek) return "ℹ️ <b>График временно недоступен</b>";
   const kp = getKyivParts(nowDate);
-  const queueRu = translateDtekText(dtek.queue);
-  const queueStr = queueRu ? ` (${queueRu})` : "";
   const todaySlots = dtek.schedule_today || [];
   const tmrwSlots = dtek.schedule_tomorrow || [];
+  const nextTmrw = tmrwSlots.length > 0 ? tmrwSlots[0]?.start || null : null;
   const lines = [
-    `📅 <b>График ДТЭК${queueStr}</b>`,
+    "📅 <b>График отключений</b>",
     "",
-    ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, kp.hourNum, Number(kp.minute)),
+    ...formatDayVisualSchedule("📅", "Сегодня", dtek.date_today, todaySlots, kp.hourNum, Number(kp.minute), nextTmrw),
   ];
   if (tmrwSlots.length > 0) {
     lines.push(
@@ -1018,7 +989,7 @@ export function buildScheduleMessage(dtek, nowDate = new Date()) {
       ...formatDayVisualSchedule("🗓", "Завтра", dtek.date_tomorrow, tmrwSlots, null, 0)
     );
   } else {
-    lines.push("", "🗓 <b>Завтра:</b> график ещё не опубликовали");
+    lines.push("", "🗓 <b>Завтра:</b> график ещё не опубликован");
   }
   return lines.join("\n");
 }

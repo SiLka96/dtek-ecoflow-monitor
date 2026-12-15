@@ -45,6 +45,7 @@ import {
   isQuietHoursKyiv,
   parseKyivSlotEpochMs,
   pinChatMessage,
+  resolveEffectiveGrid,
   runWithServiceCleanup,
   safeDeleteMessage,
   sendMessage,
@@ -1155,7 +1156,7 @@ async function handleRichieSnoozeAction(cfg, cq, messageId, fetchFn) {
       cfg,
       cfg.telegramChatId,
       messageId,
-      `⏳ <b>Отложено на 15 мин</b> (${escapeHtml(actorName)})\n🔔 Повторное напоминание придёт в <b>${hhmm}</b>`,
+      `⏳ Отложено до <b>${hhmm}</b> (${escapeHtml(actorName)})`,
       { replyMarkup: buildRichieSnoozedKeyboard() },
       fetchFn
     ).catch(() => null);
@@ -1392,7 +1393,7 @@ async function handleCallbackQueryInner(cfg, cq, cqId, data, messageId, fetchFn)
   if (data === "cb:refresh_stations") {
     const preState = await loadState(cfg, fetchFn);
     const beforeMeta = structuredClone(preState);
-    const { ecoData, oukData } = await pollActiveStations(cfg, preState, fetchFn, { wakeOukitel: true });
+    const { ecoData, oukData } = await pollActiveStations(cfg, preState, fetchFn, { wakeOukitel: false });
     applyStationSnapshotToState(preState, ecoData, oukData);
     await syncPinnedDashboard(cfg, preState, ecoData, oukData, fetchFn);
     const state = await persistDashboardAndStationDiff(
@@ -1404,34 +1405,19 @@ async function handleCallbackQueryInner(cfg, cq, cqId, data, messageId, fetchFn)
       fetchFn
     );
 
-    const fmtToastPart = (label, d) => {
-      if (!d || !d.api_ok) return `${label} не отвечает`;
-      const socStr = d.soc !== null && d.soc !== undefined ? `${d.soc}%` : "?%";
-      const gStr =
-        d.grid_status === "on"
-          ? "220В"
-          : d.grid_status === "off"
-            ? "АКБ"
-            : d.grid_status === "unknown"
-              ? "0 Вт"
-              : "офлайн";
-      return `${label} ${socStr} (${gStr})`;
-    };
-
-    let toast;
-    if (cfg.ecoflowActive && cfg.oukitelActive) {
-      toast = `Обновлено: ${fmtToastPart("EF", ecoData)} | ${fmtToastPart("OUK", oukData)}`;
-    } else if (cfg.ecoflowActive && ecoData) {
-      toast = ecoData.api_ok
-        ? `Обновлено: ${fmtToastPart("EF", ecoData)}`
-        : "Обновлено: EcoFlow не отвечает";
-    } else if (cfg.oukitelActive && oukData) {
-      toast = oukData.api_ok
-        ? `Обновлено: ${fmtToastPart("OUK", oukData)}`
-        : "Обновлено: OUKITEL не отвечает";
-    } else {
-      toast = `Обновлено: ${statusToRu(state.dtek_cache?.status || "dtek_unavailable")}`;
-    }
+    const eff = resolveEffectiveGrid(
+      cfg.mode,
+      state.dtek_cache,
+      ecoData,
+      oukData,
+      isDtekOffSuppressed(state, state.dtek_cache)
+    );
+    const toast =
+      eff === "off"
+        ? "Обновлено: света нет"
+        : eff === "on"
+          ? "Обновлено: свет есть"
+          : "Обновлено";
     await answerCallbackQuery(cfg, cqId, toast, false, fetchFn);
     return;
   }
@@ -1781,7 +1767,7 @@ async function handleSlashCommand(cfg, message, fetchFn) {
 
   if (cmd === "status") {
     let state = await loadState(cfg, fetchFn);
-    const { ecoData, oukData } = await pollActiveStations(cfg, state, fetchFn, { wakeOukitel: true });
+    const { ecoData, oukData } = await pollActiveStations(cfg, state, fetchFn, { wakeOukitel: false });
     if (ecoData || oukData) {
       const res = await updateState(
         cfg,
@@ -1807,7 +1793,7 @@ async function handleSlashCommand(cfg, message, fetchFn) {
   if (cmd === "panel") {
     const state = await loadState(cfg, fetchFn);
     const beforeMeta = structuredClone(state);
-    const { ecoData, oukData } = await pollActiveStations(cfg, state, fetchFn, { wakeOukitel: true });
+    const { ecoData, oukData } = await pollActiveStations(cfg, state, fetchFn, { wakeOukitel: false });
     applyStationSnapshotToState(state, ecoData, oukData);
     const pinnedId = await syncPinnedDashboard(cfg, state, ecoData, oukData, fetchFn);
     await persistDashboardAndStationDiff(cfg, beforeMeta, state, ecoData, oukData, fetchFn);

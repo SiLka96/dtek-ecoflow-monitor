@@ -171,16 +171,12 @@ export function buildRichieMorningPingKeyboard() {
 }
 
 export function buildRichieMorningPingMessage() {
-  return (
-    "🐶 <b>Доброе утро! Ричи уже позавтракал?</b>\n" +
-    "Нажмите кнопку до <b>12:00</b>, чтобы запустился 6-часовой таймер кормлений."
-  );
+  return "🐶 <b>Ричи уже завтракал?</b>\nОтметьте до 12:00, чтобы включился таймер.";
 }
 
 export function buildRichieNudgeMessage(richieState) {
   const nextMealNum = Math.min(RICHIE_MAX_MEALS, Number(richieState.count || 0) + 1);
-  const mealTitle = MEAL_NAMES[nextMealNum] || `Кормление ${nextMealNum}`;
-  return `🔔 <b>Напоминаю: Ричи всё ещё ждёт еду!</b> (${mealTitle}, ${nextMealNum}/${RICHIE_MAX_MEALS})`;
+  return `🔔 <b>Ричи всё ещё ждёт еду</b> (${nextMealNum}/${RICHIE_MAX_MEALS})`;
 }
 
 export function buildRichieReminderKeyboard() {
@@ -260,49 +256,26 @@ export function buildRichieStatusMessage(rootState, nowDate = new Date()) {
 
 export function buildRichieReminderMessage(richieState) {
   const nextMealNum = Math.min(RICHIE_MAX_MEALS, Number(richieState.count || 0) + 1);
-  const mealTitle = MEAL_NAMES[nextMealNum] || `Кормление ${nextMealNum}`;
-  const lastFeed =
-    Array.isArray(richieState.feedings) && richieState.feedings.length > 0
-      ? richieState.feedings[richieState.feedings.length - 1]
-      : null;
-  const lastLine = lastFeed
-    ? `\n🍽 Прошлое кормление: в <b>${formatRichieHHMM(lastFeed.at)}</b> (${escapeHtml(lastFeed.by)})`
-    : "";
-
   if (richieState.remind_kind === "snooze") {
-    return (
-      `🔔 <b>Напоминание (прошло 15 мин): пора покормить Ричи!</b> (${mealTitle}, ${nextMealNum}/${RICHIE_MAX_MEALS})` +
-      lastLine
-    );
+    return `🔔 <b>Пора покормить Ричи</b> (${nextMealNum}/${RICHIE_MAX_MEALS})`;
   }
-  return (
-    `🐶 <b>Пора покормить Ричи!</b> (${mealTitle}, ${nextMealNum}/${RICHIE_MAX_MEALS})` +
-    lastLine
-  );
+  return `🐶 <b>Пора покормить Ричи</b> (${nextMealNum}/${RICHIE_MAX_MEALS})`;
 }
 
 export function buildRichieFedConfirmationHtml(result) {
   const hhmm = formatRichieHHMM(result.fedAt);
-  const mealTitle = MEAL_NAMES[result.meal] || `Кормление ${result.meal}`;
   const actor = escapeHtml(result.actorName);
 
   if (result.completedToday) {
-    return (
-      `✅ <b>Ричи покормлен (${result.count}/${RICHIE_MAX_MEALS} · ${mealTitle})</b> в ${hhmm} · ${actor}\n` +
-      `🎉 На сегодня все кормления выполнены!`
-    );
+    return `🐶 <b>Ричи поел (${result.count}/${RICHIE_MAX_MEALS})</b> в ${hhmm} · ${actor}`;
   }
   if (result.nextRemindAt) {
-    const nextMealTitle = MEAL_NAMES[result.count + 1] || "следующее кормление";
     return (
-      `✅ <b>Ричи покормлен (${result.count}/${RICHIE_MAX_MEALS} · ${mealTitle})</b> в ${hhmm} · ${actor}\n` +
-      `⏰ Напомню про ${nextMealTitle.toLowerCase()} ровно через 6 ч — в <b>${formatRichieHHMM(result.nextRemindAt)}</b>`
+      `🐶 <b>Ричи поел (${result.count}/${RICHIE_MAX_MEALS})</b> в ${hhmm} · ${actor}\n` +
+      `Следующее в <b>${formatRichieHHMM(result.nextRemindAt)}</b>`
     );
   }
-  return (
-    `✅ <b>Ричи покормлен (${result.count}/${RICHIE_MAX_MEALS} · ${mealTitle})</b> в ${hhmm} · ${actor}\n` +
-    `ℹ️ Завтрак после 12:00 — авто-таймер на сегодня не ставится.`
-  );
+  return `🐶 <b>Ричи поел (${result.count}/${RICHIE_MAX_MEALS})</b> в ${hhmm} · ${actor}`;
 }
 
 export function recordRichieFeeding(

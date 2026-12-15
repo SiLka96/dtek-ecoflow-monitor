@@ -15,23 +15,17 @@ from ecoflow_client import EcoFlowClient
 from ecoflow_controller import apply_ecoflow_actions
 from oukitel_client import OukitelClient, apply_oukitel_actions, resolve_oukitel_wake_max_age_sec
 from notifier import (
-    build_alert_miniapp_keyboard,
     build_dashboard_keyboard,
     build_dtek_change_message,
     build_force_report_message,
     build_grid_off_message,
     build_grid_on_message,
     build_group_changed_message,
-    build_low_soc_message,
-    build_offline_message,
     build_outage_canceled_message,
     build_outage_rescheduled_message,
     build_overheat_message,
     build_pinned_dashboard,
-    build_pre_outage_keyboard,
     build_pre_outage_warning,
-    build_router_reserve_message,
-    build_stations_recharged_message,
     build_tg_channel_alert_message,
     build_tomorrow_schedule_message,
     build_voltage_alert_message,
@@ -352,17 +346,12 @@ def main() -> int:
 
         if curr_grid == "offline":
             eco_state["offline_streak"] = int(eco_state.get("offline_streak", 0)) + 1
-            if eco_state["offline_streak"] >= 2 and not eco_state.get("offline_notified"):
-                _notify(build_offline_message(is_offline=True))
+            if eco_state["offline_streak"] >= 2:
                 eco_state["offline_notified"] = True
                 eco_state["grid_status"] = "offline"
         else:
-            was_offline_notified = bool(eco_state.get("offline_notified"))
             eco_state["offline_streak"] = 0
             eco_state["offline_notified"] = False
-
-            if was_offline_notified:
-                _notify(build_offline_message(is_offline=False, eco=eco_data, dtek=state.get("dtek_cache")))
 
             if prev_grid == "on" and curr_grid == "off":
                 eco_transition_to_off = True
@@ -404,16 +393,14 @@ def main() -> int:
                     _notify(build_voltage_alert_message(vol, freq, restored=True, eco=eco_data))
                     eco_state["voltage_anomaly"] = False
 
-            # Low SOC alerts while running on battery
+            # Track low SOC flags silently in state (no technical station push in chat)
             if curr_grid == "off" and eco_data.get("soc") is not None:
                 soc = int(eco_data["soc"])
                 min_dsg = int(eco_data.get("min_dsg_soc", 20))
-                if soc <= min_dsg + 3 and not eco_state.get("warned_low_23"):
-                    _notify(build_low_soc_message(eco_data, critical=True), reply_to=state.get("active_outage_message_id"))
+                if soc <= min_dsg + 3:
                     eco_state["warned_low_23"] = True
                     eco_state["warned_low_30"] = True
-                elif soc <= min_dsg + 10 and not eco_state.get("warned_low_30"):
-                    _notify(build_low_soc_message(eco_data, critical=False), reply_to=state.get("active_outage_message_id"))
+                elif soc <= min_dsg + 10:
                     eco_state["warned_low_30"] = True
 
         _check_overheat(eco_data, eco_state, "EcoFlow")
@@ -448,25 +435,12 @@ def main() -> int:
 
         if curr_ouk_grid == "offline":
             ouk_state["offline_streak"] = int(ouk_state.get("offline_streak", 0)) + 1
-            if ouk_state["offline_streak"] >= 2 and not ouk_state.get("offline_notified"):
-                _notify(build_offline_message(is_offline=True, station_name="OUKITEL"))
+            if ouk_state["offline_streak"] >= 2:
                 ouk_state["offline_notified"] = True
                 ouk_state["grid_status"] = "offline"
         else:
-            was_ouk_offline = bool(ouk_state.get("offline_notified"))
             ouk_state["offline_streak"] = 0
             ouk_state["offline_notified"] = False
-
-            if was_ouk_offline:
-                _notify(
-                    build_offline_message(
-                        is_offline=False,
-                        eco=eco_data,
-                        dtek=state.get("dtek_cache"),
-                        ouk=ouk_data,
-                        station_name="OUKITEL",
-                    )
-                )
 
             if prev_ouk_grid == "on" and curr_ouk_grid == "off":
                 ouk_transition_to_off = True
@@ -495,21 +469,13 @@ def main() -> int:
             if ouk_data.get("ac_chg_limit") is not None:
                 ouk_state["ac_chg_limit"] = ouk_data["ac_chg_limit"]
 
-            # Low SOC alerts while running on battery
+            # Track low SOC flags silently in state (no technical station push in chat)
             if curr_ouk_grid == "off" and ouk_data.get("soc") is not None:
                 soc = int(ouk_data["soc"])
-                if soc <= 23 and not ouk_state.get("warned_low_23"):
-                    _notify(
-                        build_low_soc_message(ouk_data, critical=True, station_name="OUKITEL"),
-                        reply_to=state.get("active_outage_message_id"),
-                    )
+                if soc <= 23:
                     ouk_state["warned_low_23"] = True
                     ouk_state["warned_low_30"] = True
-                elif soc <= 30 and not ouk_state.get("warned_low_30"):
-                    _notify(
-                        build_low_soc_message(ouk_data, critical=False, station_name="OUKITEL"),
-                        reply_to=state.get("active_outage_message_id"),
-                    )
+                elif soc <= 30:
                     ouk_state["warned_low_30"] = True
             _check_overheat(ouk_data, ouk_state, "OUKITEL")
 
@@ -650,7 +616,6 @@ def main() -> int:
                 if light_currently_on:
                     msg_id = _notify(
                         build_pre_outage_warning(upcoming_fresh, dtek_fresh, eco_data, ouk=ouk_data),
-                        reply_markup=build_pre_outage_keyboard(cfg, eco_data, ouk_data),
                     )
                     if state.get("active_outage_message_id") is None and msg_id is not None:
                         state["active_outage_message_id"] = msg_id
@@ -790,7 +755,6 @@ def main() -> int:
             msg_id = _notify(
                 build_grid_off_message(dtek_cache, eco_data, ouk=ouk_data),
                 reply_to=state.get("active_outage_message_id"),
-                reply_markup=build_alert_miniapp_keyboard(cfg),
             )
             if state.get("active_outage_message_id") is None and msg_id is not None:
                 state["active_outage_message_id"] = msg_id
@@ -820,13 +784,12 @@ def main() -> int:
             _notify(
                 build_grid_on_message(dur_min, dtek_cache, eco_data, ouk=ouk_data),
                 reply_to=state.get("active_outage_message_id"),
-                reply_markup=build_alert_miniapp_keyboard(cfg),
             )
         state["active_outage_message_id"] = None
     elif curr_effective_grid == "on":
         state["active_outage_message_id"] = None
 
-    # Track deep discharge (<50%) for 100% recharged notification (zero spam on short outages)
+    # Track deep discharge (<50%) silently in state
     for st_snap in (eco_data, ouk_data):
         if st_snap and st_snap.get("api_ok") and st_snap.get("soc") is not None and int(st_snap["soc"]) < 50:
             state["deep_discharge_below_50"] = True
@@ -839,11 +802,6 @@ def main() -> int:
             if s and s.get("api_ok") and s.get("grid_status") != "offline" and s.get("soc") is not None
         ]
         if req_count > 0 and len(online_snaps) == req_count and all(int(s["soc"]) >= 99 for s in online_snaps):
-            if not args.force_report:
-                _notify(
-                    build_stations_recharged_message(eco_data, ouk_data),
-                    reply_markup=build_alert_miniapp_keyboard(cfg),
-                )
             state["deep_discharge_below_50"] = False
 
     # Refresh worker-owned flags if DTEK Playwright took noticeable time
@@ -866,15 +824,9 @@ def main() -> int:
             now_ts=now_ts,
         ))
         eco_ctrl_st = state["ecoflow"]["auto_ctrl"]
-        if eco_ctrl_st.get("survival_ac_auto_off") and not eco_ctrl_st.get("survival_notified"):
-            if not args.force_report:
-                _notify(
-                    build_router_reserve_message(int(eco_data.get("soc") or 25)),
-                    reply_to=state.get("active_outage_message_id"),
-                    reply_markup=build_alert_miniapp_keyboard(cfg),
-                )
+        if eco_ctrl_st.get("survival_ac_auto_off"):
             eco_ctrl_st["survival_notified"] = True
-        elif not eco_ctrl_st.get("survival_ac_auto_off"):
+        else:
             eco_ctrl_st["survival_notified"] = False
     if cfg.oukitel_active and ouk_data is not None:
         ctrl_notes.extend(apply_oukitel_actions(
@@ -892,8 +844,6 @@ def main() -> int:
     # 6. Manual --force-report
     if args.force_report:
         report_text = build_force_report_message(mode, dtek_cache, eco_data, ouk=ouk_data)
-        if ctrl_notes:
-            report_text += "\n" + "\n".join(ctrl_notes)
         _notify(report_text)
 
     # 7. Update Pinned Live Dashboard (rotating pin at ~09:00 Kyiv for Morning Briefing on outage days)
@@ -909,7 +859,7 @@ def main() -> int:
         and len(today_slots_now) > 0
     )
     if should_morning_pin:
-        dashboard_html = "☀️ <b>Доброе утро! План по свету на сегодня</b>\n\n" + dashboard_html
+        dashboard_html = "☀️ <b>Доброе утро</b>\n\n" + dashboard_html
         state["last_morning_briefing_date"] = today_kyiv_str
     reply_markup = build_dashboard_keyboard(cfg, state)
     _pinned_id, dash_note, title_note = sync_dashboard_and_title(

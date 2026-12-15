@@ -571,22 +571,24 @@ test("2-step AC confirmation, cancel, and /turbo guard in DTEK_ONLY mode", async
   assert.match(toasts.at(-1), /ВЫКЛ/);
 });
 
-test("Pinned dashboard displays pause and manual override banners", () => {
+test("Pinned dashboard stays minimalist without technical banners or station telemetry", () => {
   const cfg = loadConfig(baseEnv());
   const now = new Date("2026-12-02T12:00:00Z"); // 14:00 Kyiv
   const exp = Math.floor(now.getTime() / 1000) + 7200; // 16:00 Kyiv
   const html = buildPinnedDashboard(
     cfg,
     { status: "on", schedule_today: [{ start: "15:00", end: "18:00" }] },
-    null,
+    { grid_status: "on", soc: 88 },
     {
       auto_control_paused: true,
       manual_override: { mode: "turbo", watts: 800, expires_at: exp },
     },
     now
   );
-  assert.match(html, /Авто-режим на паузе/);
-  assert.match(html, /Ручная зарядка до 16:00/);
+  assert.match(html, /Свет есть/);
+  assert.doesNotMatch(html, /Авто-режим на паузе/);
+  assert.doesNotMatch(html, /Ручная зарядка/);
+  assert.doesNotMatch(html, /EcoFlow|OUKITEL|88%/);
 
   const sched = buildScheduleMessage({
     queue: "Черга 1.1",
@@ -597,6 +599,7 @@ test("Pinned dashboard displays pause and manual override banners", () => {
   });
   assert.match(sched, /3 ч/);
   assert.match(sched, /09:00–12:00/);
+  assert.doesNotMatch(sched, /Очередь/);
 });
 
 test("Full EcoFlow status fetch, cb:refresh_stations, cb:toggle_auto, /status, /schedule, /panel", async () => {
@@ -735,8 +738,8 @@ test("Full EcoFlow status fetch, cb:refresh_stations, cb:toggle_auto, /status, /
     },
     routerMock
   );
-  assert.match(toasts[0], /Обновлено: EF 94%/);
-  assert.equal(titles[0], "🟢 Свет | 94%");
+  assert.match(toasts[0], /Обновлено: свет есть/i);
+  assert.equal(titles[0], "🟢 Свет есть");
   assert.equal(edited.length, 1);
 
   await handleUpdate(
@@ -761,14 +764,15 @@ test("Full EcoFlow status fetch, cb:refresh_stations, cb:toggle_auto, /status, /
     routerMock
   );
   assert.equal(gistPatches, patchesBeforeSchedule);
-  assert.match(sent[0].text, /График ДТЭК/);
+  assert.match(sent[0].text, /График отключений/);
 
   await handleUpdate(
     cfg,
     { update_id: 33, message: { chat: { id: -100999888777 }, text: "/status" } },
     routerMock
   );
-  assert.match(sent[1].text, /Текущий статус/);
+  assert.match(sent[1].text, /Свет есть/);
+  assert.doesNotMatch(sent[1].text, /EcoFlow:|OUKITEL:/);
 
   await handleUpdate(
     cfg,
@@ -784,7 +788,7 @@ test("Concurrency & error safety: DTEK_ONLY refresh avoids redundant Gist PATCH,
   let dtekGistPatches = 0;
   let dtekState = {
     pinned_message_id: 55,
-    last_chat_title: "🟢 Свет (ДТЭК)",
+    last_chat_title: "🟢 Свет есть",
     last_title_status: "on",
     last_title_soc: null,
     dtek_cache: { status: "on", schedule_today: [] },
@@ -831,12 +835,12 @@ test("Concurrency & error safety: DTEK_ONLY refresh avoids redundant Gist PATCH,
     dtekMock
   );
   assert.equal(dtekGistPatches, 0);
-  assert.match(dtekToasts[0], /Обновлено: Свет есть/);
+  assert.match(dtekToasts[0], /Обновлено: свет есть/i);
 
   // Simulate concurrent GH Actions write during /panel (pinned_message_id changes from null -> 88)
   let concurrentState = {
     pinned_message_id: null,
-    last_chat_title: "🟢 Свет (ДТЭК)",
+    last_chat_title: "🟢 Свет есть",
     last_title_status: "on",
     last_title_soc: null,
     warned_slot_ids: ["old"],
@@ -1145,9 +1149,10 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
     },
     oukRouterMock
   );
-  assert.match(toasts[0], /Обновлено: OUK 99% \(220В\)/);
-  assert.equal(titles[0], "🟢 Свет | 99%");
-  assert.match(edited[0].text, /OUKITEL:/);
+  assert.match(toasts[0], /Обновлено: свет есть/i);
+  assert.equal(titles[0], "🟢 Свет есть");
+  assert.match(edited[0].text, /Свет есть/);
+  assert.doesNotMatch(edited[0].text, /OUKITEL:|EcoFlow:/);
   assert.equal(gistState.oukitel.token, "ouk_tok_1");
   assert.equal(gistState.oukitel.ac_enabled, 1);
 
@@ -1156,7 +1161,8 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
     { update_id: 51, message: { chat: { id: -100999888777 }, text: "/status" } },
     oukRouterMock
   );
-  assert.match(sent[0].text, /OUKITEL:/);
+  assert.match(sent[0].text, /Свет есть/);
+  assert.doesNotMatch(sent[0].text, /OUKITEL:|EcoFlow:/);
   assert.doesNotMatch(sent[0].text, /в разработке/);
 
   await handleUpdate(
@@ -1326,7 +1332,7 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
   assert.equal(transientState.oukitel.grid_status, "on");
   assert.equal(transientState.oukitel.offline_streak, 0);
   assert.equal(transientPatches, 1);
-  assert.match(transientToasts[0], /OUKITEL не отвечает/);
+  assert.match(transientToasts[0], /Обновлено: свет есть/i);
 
   // setOukitelAcEnabled 5032 retry with state=null only re-logins once
   let acLoginCalls = 0;
@@ -1455,8 +1461,8 @@ test("OUKITEL crypto parity, token reuse, 5032 re-login, AC toggle, and router i
     },
     dualMock
   );
-  assert.equal(dualTitles[0], "🟢 Свет | 100%/58%");
-  assert.equal(dualState.last_chat_title, "🟢 Свет | 100%/58%");
+  assert.equal(dualTitles[0], "🟢 Свет есть");
+  assert.equal(dualState.last_chat_title, "🟢 Свет есть");
 });
 
 test("OUKITEL bypass grid detection + EcoFlow DC-off ban + beacon & webhook service message cleanup", async () => {
@@ -1892,7 +1898,7 @@ test("RIVER 2 Pro real OpenAPI quota parsing, moduleType 5 commands, cb:ef_med, 
   assert.equal(putBodies[0].operateType, "acChgCfg");
   assert.equal(putBodies[0].params.chgWatts, 500);
   assert.equal(putBodies[0].params.chgPauseFlag, 0);
-  assert.equal(chatTitles.at(-1), "🟢 Свет | 87%/91%");
+  assert.equal(chatTitles.at(-1), "🟢 Свет есть");
 });
 
 test("OUKITEL stale cache forces unknown & early-restoration slot guard prevents false off", () => {
